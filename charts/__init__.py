@@ -1,0 +1,1 @@
+# Charts module for economic dashboard
