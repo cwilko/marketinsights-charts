@@ -7,16 +7,22 @@ from datetime import datetime, timedelta
 import logging
 
 # Import local modules
-from config import DASHBOARD_TITLE, PAGE_ICON, CACHE_TTL
+from config import (
+    DASHBOARD_TITLE, PAGE_ICON, CACHE_TTL,
+    MAX_CHART_POINTS, DEFAULT_TIME_PERIOD, PERFORMANCE_MODE,
+    MAX_TIMESERIES_RECORDS, MAX_BOND_RECORDS
+)
 from data_loader import (
-    load_fed_funds_daily, load_fed_funds_monthly, load_unemployment_rate,
-    load_sp500, load_vix, load_treasury_yields, load_cpi, load_gdp, load_pe_ratios,
-    get_latest_metrics, get_uk_latest_metrics, filter_data_by_date_range,
+    load_fed_funds_daily, load_fed_funds_daily_aggregated, load_fed_funds_monthly, load_unemployment_rate,
+    load_sp500, load_sp500_aggregated, load_vix, load_vix_aggregated, load_treasury_yields, load_treasury_yields_aggregated, load_cpi, load_gdp, load_pe_ratios,
+    get_latest_metrics, get_uk_latest_metrics, filter_data_by_date_range, calculate_aggregation_level, optimize_for_charting,
     load_uk_cpi, load_uk_unemployment, load_uk_gdp, load_uk_bank_rate,
-    load_boe_yield_curves, load_boe_yield_curves_latest, load_ftse_100,
+    load_boe_yield_curves, load_boe_yield_curves_aggregated, load_boe_yield_curves_latest, 
+    load_boe_yield_curves_selective, load_boe_yield_curves_aggregated_selective, load_ftse_100,
     load_gilt_market_prices, load_gilt_market_prices_latest,
     load_index_linked_gilt_prices, load_index_linked_gilt_prices_latest,
-    load_corporate_bond_prices, load_corporate_bond_prices_latest
+    load_corporate_bond_prices, load_corporate_bond_prices_latest,
+    get_database_connection
 )
 from charts.economic_indicators import (
     create_fed_funds_chart, create_fed_funds_daily_chart, create_fed_funds_monthly_chart,
@@ -64,10 +70,15 @@ def main():
     st.sidebar.title("📅 Date Range")
     
     # Preset time periods
+    # Get the index for the default time period
+    time_periods = ["1 Year", "2 Years", "5 Years", "10 Years", "25 Years", "All Data"]
+    default_index = time_periods.index(DEFAULT_TIME_PERIOD) if DEFAULT_TIME_PERIOD in time_periods else 0
+    
     time_period = st.sidebar.selectbox(
         "Select time period:",
-        ["1 Year", "2 Years", "5 Years", "10 Years", "25 Years", "All Data"],
-        index=2  # Default to 5 Years
+        time_periods,
+        index=default_index,
+        help="Longer periods automatically use downsampling for better performance"
     )
     
     # Convert to date range
@@ -85,31 +96,9 @@ def main():
     else:  # All Data
         start_date = datetime(1950, 1, 1)  # Far back date to access all historical data
     
-    # Custom date picker
-    with st.sidebar.expander("🎯 Custom Date Range"):
-        custom_start = st.date_input(
-            "Start date:",
-            value=start_date.date(),
-            max_value=datetime.now().date()
-        )
-        custom_end = st.date_input(
-            "End date:",
-            value=end_date.date(),
-            max_value=datetime.now().date()
-        )
-        
-        if st.button("Apply Custom Range"):
-            start_date = datetime.combine(custom_start, datetime.min.time())
-            end_date = datetime.combine(custom_end, datetime.min.time())
     
     # Store date range in session state for use in pages
     st.session_state.date_range = (start_date, end_date)
-    st.sidebar.write(f"**Viewing:** {start_date.strftime('%Y-%m-%d')} to {end_date.strftime('%Y-%m-%d')}")
-    
-    # Add data refresh button
-    if st.sidebar.button("🔄 Refresh Data"):
-        st.cache_data.clear()
-        st.rerun()
     
     # Main content area
     if page == "Overview":
@@ -128,6 +117,26 @@ def main():
 def show_overview():
     """Display overview dashboard page."""
     st.header("📊 Economic Data Overview")
+    
+    # Performance monitoring section
+    if st.checkbox("📊 Show Performance Metrics", help="Display data loading and chart optimization metrics"):
+        perf_col1, perf_col2, perf_col3 = st.columns(3)
+        
+        with perf_col1:
+            cache_info = st.cache_data.get_stats()
+            st.metric("Cache Hits", f"{len(cache_info) if cache_info else 0}")
+        
+        with perf_col2:
+            if hasattr(st.session_state, 'date_range'):
+                start_date, end_date = st.session_state.date_range
+                time_span = (end_date - start_date).days
+                st.metric("Time Span", f"{time_span} days")
+            else:
+                st.metric("Time Span", "N/A")
+        
+        with perf_col3:
+            performance_mode = getattr(st.session_state, 'performance_mode', 'Auto (Recommended)')
+            st.metric("Performance Mode", performance_mode)
     
     # Load latest metrics
     with st.spinner("Loading latest metrics..."):
@@ -162,31 +171,53 @@ def show_overview():
     
     with col1:
         st.subheader("Fed Funds Rate")
-        daily_fed = load_fed_funds_daily()
         
-        # Apply date filtering from sidebar selection
+        # Use intelligent loading with date range
         if hasattr(st.session_state, 'date_range'):
             start_date, end_date = st.session_state.date_range
-            daily_fed = filter_data_by_date_range(daily_fed, start_date, end_date)
+            daily_fed = load_fed_funds_daily(start_date, end_date)
+        else:
+            daily_fed = load_fed_funds_daily()
         
         if not daily_fed.empty:
+            # Show data point count
+            original_count = len(daily_fed)
+            
+            # Apply chart-level optimization if needed
+            if len(daily_fed) > MAX_CHART_POINTS:
+                daily_fed = optimize_for_charting(daily_fed)
+                st.caption(f"📊 Chart optimized: {original_count:,} → {len(daily_fed):,} points")
+            else:
+                st.caption(f"📊 Data points: {original_count:,}")
+                
             fig = create_fed_funds_daily_chart(daily_fed)
             if fig:
-                st.plotly_chart(fig, use_container_width=True, key="overview_fed")
+                st.plotly_chart(fig, width='stretch', key="overview_fed")
     
     with col2:
         st.subheader("S&P 500")
-        sp500 = load_sp500()
         
-        # Apply date filtering from sidebar selection
+        # Use intelligent loading with date range  
         if hasattr(st.session_state, 'date_range'):
             start_date, end_date = st.session_state.date_range
-            sp500 = filter_data_by_date_range(sp500, start_date, end_date)
+            sp500 = load_sp500(start_date, end_date)
+        else:
+            sp500 = load_sp500()
         
         if not sp500.empty:
+            # Show data point count
+            original_count = len(sp500)
+            
+            # Apply chart-level optimization if needed
+            if len(sp500) > MAX_CHART_POINTS:
+                sp500 = optimize_for_charting(sp500)
+                st.caption(f"📊 Chart optimized: {original_count:,} → {len(sp500):,} points")
+            else:
+                st.caption(f"📊 Data points: {original_count:,}")
+                
             fig = create_sp500_chart(sp500)
             if fig:
-                st.plotly_chart(fig, use_container_width=True, key="overview_sp500")
+                st.plotly_chart(fig, width='stretch', key="overview_sp500")
 
 def show_economic_indicators():
     """Display economic indicators page."""
@@ -205,7 +236,7 @@ def show_economic_indicators():
     if not monthly_fed.empty:
         fig = create_fed_funds_monthly_chart(monthly_fed)
         if fig:
-            st.plotly_chart(fig, use_container_width=True, key="econ_fed")
+            st.plotly_chart(fig, width='stretch', key="econ_fed")
     else:
         st.info("No Federal Funds Rate data available")
     
@@ -222,7 +253,7 @@ def show_economic_indicators():
     if not unemployment.empty:
         fig = create_unemployment_chart(unemployment)
         if fig:
-            st.plotly_chart(fig, use_container_width=True, key="econ_unemployment")
+            st.plotly_chart(fig, width='stretch', key="econ_unemployment")
     else:
         st.info("No unemployment data available")
     
@@ -239,7 +270,7 @@ def show_economic_indicators():
     if not cpi.empty:
         fig = create_cpi_chart(cpi)
         if fig:
-            st.plotly_chart(fig, use_container_width=True, key="econ_cpi")
+            st.plotly_chart(fig, width='stretch', key="econ_cpi")
     else:
         st.info("No CPI data available")
     
@@ -256,7 +287,7 @@ def show_economic_indicators():
     if not gdp.empty:
         fig = create_gdp_chart(gdp)
         if fig:
-            st.plotly_chart(fig, use_container_width=True, key="econ_gdp")
+            st.plotly_chart(fig, width='stretch', key="econ_gdp")
     else:
         st.info("No GDP data available")
 
@@ -267,52 +298,52 @@ def show_market_data():
     # S&P 500
     st.subheader("S&P 500 Index")
     with st.spinner("Loading S&P 500 data..."):
-        sp500 = load_sp500()
-        
-        # Apply date filtering from sidebar selection
+        # Use intelligent loading with date range
         if hasattr(st.session_state, 'date_range'):
             start_date, end_date = st.session_state.date_range
-            sp500 = filter_data_by_date_range(sp500, start_date, end_date)
+            sp500 = load_sp500(start_date, end_date)
+        else:
+            sp500 = load_sp500()
     
     if not sp500.empty:
         fig = create_sp500_chart(sp500)
         if fig:
-            st.plotly_chart(fig, use_container_width=True, key="market_sp500")
+            st.plotly_chart(fig, width='stretch', key="market_sp500")
     else:
         st.info("No S&P 500 data available")
     
-    # VIX
+    # VIX  
     st.subheader("VIX Volatility Index")
     with st.spinner("Loading VIX data..."):
-        vix = load_vix()
-        
-        # Apply date filtering from sidebar selection
+        # Use intelligent loading with date range
         if hasattr(st.session_state, 'date_range'):
             start_date, end_date = st.session_state.date_range
-            vix = filter_data_by_date_range(vix, start_date, end_date)
+            vix = load_vix(start_date, end_date)
+        else:
+            vix = load_vix()
     
     if not vix.empty:
         fig = create_vix_chart(vix)
         if fig:
-            st.plotly_chart(fig, use_container_width=True, key="market_vix")
+            st.plotly_chart(fig, width='stretch', key="market_vix")
     else:
         st.info("No VIX data available")
     
     # Treasury Yields
     st.subheader("Treasury Yield Curve")
     with st.spinner("Loading Treasury yields data..."):
-        treasury = load_treasury_yields()
-        
-        # Apply date filtering from sidebar selection
+        # Use intelligent loading with date range
         if hasattr(st.session_state, 'date_range'):
             start_date, end_date = st.session_state.date_range
-            treasury = filter_data_by_date_range(treasury, start_date, end_date)
+            treasury = load_treasury_yields(start_date, end_date)
+        else:
+            treasury = load_treasury_yields()
     
     if not treasury.empty:
         # Current yield curve
         fig_curve = create_treasury_yield_curve(treasury)
         if fig_curve:
-            st.plotly_chart(fig_curve, use_container_width=True, key="market_treasury_curve")
+            st.plotly_chart(fig_curve, width='stretch', key="market_treasury_curve")
         
         # Historical yields
         st.subheader("Historical Treasury Yields")
@@ -325,7 +356,7 @@ def show_market_data():
         if selected_maturities:
             fig_historical = create_treasury_historical_chart(treasury, selected_maturities)
             if fig_historical:
-                st.plotly_chart(fig_historical, use_container_width=True, key="market_treasury_historical")
+                st.plotly_chart(fig_historical, width='stretch', key="market_treasury_historical")
     else:
         st.info("No Treasury yields data available")
     
@@ -342,7 +373,7 @@ def show_market_data():
     if not pe_ratios.empty:
         fig = create_pe_ratios_chart(pe_ratios)
         if fig:
-            st.plotly_chart(fig, use_container_width=True, key="market_pe_ratios")
+            st.plotly_chart(fig, width='stretch', key="market_pe_ratios")
     else:
         st.info("No P/E ratios data available")
 
@@ -350,61 +381,83 @@ def show_data_status():
     """Display data status and diagnostics."""
     st.header("🔍 Data Status")
     
-    # Data availability check
+    # Data availability check using efficient SQL queries
     st.subheader("Data Availability")
     
-    data_sources = [
-        ("Daily Fed Funds Rate", load_fed_funds_daily),
-        ("Monthly Fed Funds Rate", load_fed_funds_monthly),
-        ("Unemployment Rate", load_unemployment_rate),
-        ("S&P 500 Index", load_sp500),
-        ("VIX Index", load_vix),
-        ("Treasury Yields", load_treasury_yields),
-        ("Consumer Price Index", load_cpi),
-        ("GDP", load_gdp),
-        ("P/E Ratios", load_pe_ratios),
-        # UK Data Sources
-        ("UK Consumer Price Index", load_uk_cpi),
-        ("UK Unemployment Rate", load_uk_unemployment),
-        ("UK GDP (Monthly)", load_uk_gdp),
-        ("UK Bank Rate", load_uk_bank_rate),
-        ("BoE Yield Curves", load_boe_yield_curves),
-        ("FTSE 100 Index", load_ftse_100),
-        ("Gilt Market Prices", load_gilt_market_prices),
-        ("Index-Linked Gilt Prices", load_index_linked_gilt_prices),
-        ("Corporate Bond Prices", load_corporate_bond_prices)
+    # Map table names to display names
+    data_tables = [
+        ("Daily Fed Funds Rate", "daily_federal_funds_rate", "date"),
+        ("Monthly Fed Funds Rate", "federal_funds_rate", "date"), 
+        ("Unemployment Rate", "unemployment_rate", "date"),
+        ("S&P 500 Index", "sp500_index", "date"),
+        ("VIX Index", "vix_index", "date"),
+        ("Treasury Yields", "fred_treasury_yields", "date"),
+        ("Consumer Price Index", "consumer_price_index", "date"),
+        ("GDP", "gross_domestic_product", "quarter"),
+        ("P/E Ratios", "pe_ratios", "date"),
+        ("UK Consumer Price Index", "uk_consumer_price_index", "date"),
+        ("UK Unemployment Rate", "uk_unemployment_rate", "date"),
+        ("UK GDP (Monthly)", "uk_gross_domestic_product", "date"),
+        ("UK Bank Rate", "uk_monthly_bank_rate", "date"),
+        ("BoE Yield Curves", "boe_yield_curves", "date"),
+        ("FTSE 100 Index", "ftse_100_index", "date"),
+        ("Gilt Market Prices", "gilt_market_prices", "scraped_date"),
+        ("Index-Linked Gilt Prices", "index_linked_gilt_prices", "scraped_date"),
+        ("Corporate Bond Prices", "corporate_bond_prices", "scraped_date")
     ]
     
-    status_data = []
-    for name, loader_func in data_sources:
+    with st.spinner("Checking data status..."):
+        status_data = []
+        
         try:
-            df = loader_func()
-            if df.empty:
-                status = "❌ No Data"
-                last_update = "N/A"
-                record_count = 0
-            else:
-                status = "✅ Available"
-                if 'date' in df.columns:
-                    last_update = df['date'].max().strftime('%Y-%m-%d')
-                else:
-                    last_update = "Unknown"
-                record_count = len(df)
+            conn = get_database_connection()
+            
+            for display_name, table_name, date_column in data_tables:
+                try:
+                    # Use efficient COUNT and MIN/MAX queries
+                    query = f"""
+                    SELECT 
+                        COUNT(*) as record_count,
+                        MIN({date_column}) as earliest_date,
+                        MAX({date_column}) as latest_date
+                    FROM {table_name}
+                    """
+                    
+                    result = pd.read_sql_query(query, conn)
+                    
+                    if len(result) > 0 and result.iloc[0]['record_count'] > 0:
+                        status = "✅ Available"
+                        record_count = f"{result.iloc[0]['record_count']:,}"
+                        earliest_date = pd.to_datetime(result.iloc[0]['earliest_date']).strftime('%Y-%m-%d')
+                        latest_date = pd.to_datetime(result.iloc[0]['latest_date']).strftime('%Y-%m-%d')
+                    else:
+                        status = "❌ No Data"
+                        record_count = "0"
+                        earliest_date = "N/A"
+                        latest_date = "N/A"
+                        
+                except Exception as e:
+                    status = f"⚠️ Error: {str(e)[:30]}..."
+                    record_count = "Unknown"
+                    earliest_date = "N/A"
+                    latest_date = "N/A"
+                
+                status_data.append({
+                    "Data Source": display_name,
+                    "Status": status,
+                    "Records": record_count,
+                    "Earliest Date": earliest_date,
+                    "Latest Date": latest_date
+                })
+            
+            conn.close()
             
         except Exception as e:
-            status = f"⚠️ Error: {str(e)[:50]}"
-            last_update = "N/A"
-            record_count = 0
-        
-        status_data.append({
-            "Data Source": name,
-            "Status": status,
-            "Latest Data": last_update,
-            "Records": record_count
-        })
+            st.error(f"Database connection error: {str(e)}")
+            return
     
     status_df = pd.DataFrame(status_data)
-    st.dataframe(status_df, use_container_width=True)
+    st.dataframe(status_df, width='stretch')
     
     # Database connection info
     st.subheader("Database Information")
@@ -447,7 +500,7 @@ def show_uk_economic_indicators():
     if not uk_bank_rate.empty:
         fig = create_uk_bank_rate_chart(uk_bank_rate)
         if fig:
-            st.plotly_chart(fig, use_container_width=True, key="uk_bank_rate")
+            st.plotly_chart(fig, width='stretch', key="uk_bank_rate")
     else:
         st.info("No UK Bank Rate data available")
     
@@ -464,7 +517,7 @@ def show_uk_economic_indicators():
     if not uk_cpi.empty:
         fig = create_uk_cpi_chart(uk_cpi)
         if fig:
-            st.plotly_chart(fig, use_container_width=True, key="uk_cpi")
+            st.plotly_chart(fig, width='stretch', key="uk_cpi")
     else:
         st.info("No UK CPI data available")
     
@@ -482,7 +535,7 @@ def show_uk_economic_indicators():
     if not uk_unemployment.empty:
         fig = create_uk_unemployment_chart(uk_unemployment)
         if fig:
-            st.plotly_chart(fig, use_container_width=True, key="uk_unemployment")
+            st.plotly_chart(fig, width='stretch', key="uk_unemployment")
     else:
         if not uk_unemployment_raw.empty:
             # Data exists but filtered out by date range
@@ -514,7 +567,7 @@ def show_uk_economic_indicators():
     if not uk_gdp.empty:
         fig = create_uk_gdp_chart(uk_gdp)
         if fig:
-            st.plotly_chart(fig, use_container_width=True, key="uk_gdp")
+            st.plotly_chart(fig, width='stretch', key="uk_gdp")
     else:
         st.info("No UK GDP data available")
 
@@ -525,17 +578,17 @@ def show_uk_market_data():
     # FTSE 100 Index
     st.subheader("FTSE 100 Index")
     with st.spinner("Loading FTSE 100 data..."):
-        ftse_100 = load_ftse_100()
-        
-        # Apply date filtering
+        # Use intelligent loading with date range
         if hasattr(st.session_state, 'date_range'):
             start_date, end_date = st.session_state.date_range
-            ftse_100 = filter_data_by_date_range(ftse_100, start_date, end_date)
+            ftse_100 = load_ftse_100(start_date, end_date)
+        else:
+            ftse_100 = load_ftse_100()
     
     if not ftse_100.empty:
         fig = create_ftse_100_chart(ftse_100)
         if fig:
-            st.plotly_chart(fig, use_container_width=True, key="ftse_100")
+            st.plotly_chart(fig, width='stretch', key="ftse_100")
     else:
         st.info("No FTSE 100 data available")
     
@@ -549,7 +602,7 @@ def show_uk_market_data():
         st.subheader("Current Yield Curves (All Types)")
         fig_comprehensive = create_boe_yield_curves_comprehensive(boe_yield_curves)
         if fig_comprehensive:
-            st.plotly_chart(fig_comprehensive, use_container_width=True, key="boe_comprehensive_curves")
+            st.plotly_chart(fig_comprehensive, width='stretch', key="boe_comprehensive_curves")
         
         # Individual yield type selector
         st.subheader("Individual Yield Curve")
@@ -562,43 +615,121 @@ def show_uk_market_data():
         
         fig_single = create_boe_yield_curve_single_type(boe_yield_curves, selected_yield_type)
         if fig_single:
-            st.plotly_chart(fig_single, use_container_width=True, key=f"boe_{selected_yield_type}_curve")
+            st.plotly_chart(fig_single, width='stretch', key=f"boe_{selected_yield_type}_curve")
         
         # Historical trends
         st.subheader("Historical Yield Trends")
-        with st.spinner("Loading historical BoE yield data..."):
-            boe_historical = load_boe_yield_curves()
-            
-            if hasattr(st.session_state, 'date_range'):
-                start_date, end_date = st.session_state.date_range
-                boe_historical = filter_data_by_date_range(boe_historical, start_date, end_date)
         
-        if not boe_historical.empty:
-            col1, col2 = st.columns(2)
-            with col1:
-                hist_yield_type = st.selectbox(
-                    "Yield type for historical view:",
-                    options=['nominal', 'real', 'inflation', 'ois'],
-                    index=0,
-                    key="hist_yield_type"
-                )
-            with col2:
-                available_maturities = sorted(boe_historical['maturity_years'].unique())
-                default_maturities = [m for m in [2, 5, 10, 20, 30] if m in available_maturities][:3]
+        # Step 1: Get available yield types and maturities (cached in session state)
+        if 'boe_metadata' not in st.session_state:
+            with st.spinner("Loading available yield data options..."):
+                metadata_query = """
+                SELECT DISTINCT yield_type, maturity_years 
+                FROM boe_yield_curves 
+                ORDER BY yield_type, maturity_years
+                """
+                conn = get_database_connection()
+                metadata_df = pd.read_sql_query(metadata_query, conn)
+                conn.close()
                 
-                selected_maturities = st.multiselect(
-                    "Select maturities (years):",
-                    options=available_maturities,
-                    default=default_maturities,
-                    help="Choose up to 5 maturities for cleaner visualization"
-                )
+                available_yield_types = sorted(metadata_df['yield_type'].unique())
+                all_available_maturities = sorted(metadata_df['maturity_years'].unique())
+                
+                # Cache in session state
+                st.session_state.boe_metadata = {
+                    'yield_types': available_yield_types,
+                    'maturities': all_available_maturities,
+                    'metadata_df': metadata_df
+                }
+        else:
+            # Use cached metadata
+            available_yield_types = st.session_state.boe_metadata['yield_types']
+            all_available_maturities = st.session_state.boe_metadata['maturities']
+            metadata_df = st.session_state.boe_metadata['metadata_df']
+        
+        # Step 2: User selections
+        col1, col2 = st.columns(2)
+        with col1:
+            default_yield_type = 'nominal' if 'nominal' in available_yield_types else available_yield_types[0]
+            hist_yield_type = st.selectbox(
+                "Yield type for historical view:",
+                options=available_yield_types,
+                index=available_yield_types.index(default_yield_type),
+                key="hist_yield_type"
+            )
+        with col2:
+            # Filter maturities available for the selected yield type
+            type_maturities = sorted(metadata_df[metadata_df['yield_type'] == hist_yield_type]['maturity_years'].unique())
+            available_maturities = type_maturities if type_maturities else all_available_maturities
             
-            if selected_maturities:
+            # Pick sensible defaults from available maturities
+            if available_maturities:
+                default_maturities = []
+                preferred_maturities = [2, 5, 10, 20, 30]
+                for pref in preferred_maturities:
+                    if pref in available_maturities:
+                        default_maturities.append(pref)
+                    if len(default_maturities) >= 3:
+                        break
+                
+                # If we don't have enough preferred maturities, add others
+                if len(default_maturities) < 3:
+                    for mat in available_maturities:
+                        if mat not in default_maturities:
+                            default_maturities.append(mat)
+                        if len(default_maturities) >= 3:
+                            break
+            else:
+                default_maturities = []
+            
+            selected_maturities = st.multiselect(
+                "Select maturities (years):",
+                options=available_maturities,
+                default=default_maturities,
+                help=f"Available maturities for {hist_yield_type}: {available_maturities}"
+            )
+        
+        # Step 3: Load only the selected data
+        if selected_maturities:
+            with st.spinner(f"Loading {hist_yield_type} yield data for {len(selected_maturities)} maturities..."):
+                # Get time span for aggregation logic
+                if hasattr(st.session_state, 'date_range'):
+                    start_date, end_date = st.session_state.date_range
+                    time_span_days = (end_date - start_date).days
+                else:
+                    time_span_days = 365  # Default to 1 year
+                
+                # Load only the selected yield type and maturities
+                boe_historical = load_boe_yield_curves_aggregated_selective(
+                    time_span_days=time_span_days,
+                    yield_types=[hist_yield_type],
+                    maturities=selected_maturities,
+                    key_maturities_only=False
+                )
+                
+                # Apply date filtering if needed
+                if hasattr(st.session_state, 'date_range') and not boe_historical.empty:
+                    start_date, end_date = st.session_state.date_range
+                    boe_historical = boe_historical[
+                        (boe_historical['date'] >= start_date) & 
+                        (boe_historical['date'] <= end_date)
+                    ]
+            
+            if not boe_historical.empty:
+                # Show optimized data loading statistics
+                st.caption(f"📊 Selectively loaded {len(boe_historical):,} data points for {hist_yield_type} yields ({len(selected_maturities)} maturities) from {boe_historical['date'].min().strftime('%Y-%m-%d')} to {boe_historical['date'].max().strftime('%Y-%m-%d')}")
+                
                 fig_historical = create_boe_historical_yields_chart(
                     boe_historical, hist_yield_type, selected_maturities
                 )
                 if fig_historical:
-                    st.plotly_chart(fig_historical, use_container_width=True, key="boe_historical_yields")
+                    st.plotly_chart(fig_historical, width='stretch', key="boe_historical_yields")
+                else:
+                    st.warning("No data available for the selected yield type and maturities combination.")
+            else:
+                st.warning("No data available for the selected combination. Try adjusting the date range or selections.")
+        else:
+            st.info("Please select at least one maturity to display historical yield trends.")
     else:
         st.info("No BoE yield curve data available - please check data collection status")
     
@@ -608,7 +739,7 @@ def show_uk_market_data():
     
     if not boe_yield_curves.empty:
         # Check if we have inflation/breakeven data
-        boe_full_data = load_boe_yield_curves()
+        boe_full_data = load_boe_yield_curves(key_maturities_only=True)
         if hasattr(st.session_state, 'date_range'):
             start_date, end_date = st.session_state.date_range
             boe_full_data = filter_data_by_date_range(boe_full_data, start_date, end_date)
@@ -620,7 +751,7 @@ def show_uk_market_data():
             st.subheader("Breakeven Inflation Trends")
             fig_breakeven_trends = create_breakeven_inflation_chart(boe_full_data)
             if fig_breakeven_trends:
-                st.plotly_chart(fig_breakeven_trends, use_container_width=True, key="breakeven_trends")
+                st.plotly_chart(fig_breakeven_trends, width='stretch', key="breakeven_trends")
             
             # Current breakeven levels with signals
             col1, col2 = st.columns([1, 1])
@@ -629,13 +760,13 @@ def show_uk_market_data():
                 st.subheader("Current Breakeven Levels")
                 fig_current_levels = create_breakeven_current_levels_chart(load_boe_yield_curves_latest())
                 if fig_current_levels:
-                    st.plotly_chart(fig_current_levels, use_container_width=True, key="current_breakevens")
+                    st.plotly_chart(fig_current_levels, width='stretch', key="current_breakevens")
             
             with col2:
                 st.subheader("Trading Opportunities")
                 opportunities_df = create_breakeven_trading_opportunities(load_boe_yield_curves_latest())
                 if opportunities_df is not None and not opportunities_df.empty:
-                    st.dataframe(opportunities_df, use_container_width=True, key="breakeven_opportunities")
+                    st.dataframe(opportunities_df, width='stretch', key="breakeven_opportunities")
                 
                 # Add interpretation guide
                 with st.expander("💡 How to Interpret Signals"):
@@ -674,7 +805,7 @@ def show_uk_market_data():
             gilt_market_prices, index_linked_prices, corporate_bond_prices
         )
         if fig_comprehensive:
-            st.plotly_chart(fig_comprehensive, use_container_width=True, key="comprehensive_bond_analysis")
+            st.plotly_chart(fig_comprehensive, width='stretch', key="comprehensive_bond_analysis")
         
         # Summary metrics for all bond types
         col1, col2, col3 = st.columns(3)
@@ -735,13 +866,13 @@ def show_uk_market_data():
         # Main gilt analysis chart (2x2 subplots)
         fig_gilt_analysis = create_gilt_market_prices_chart(gilt_market_prices)
         if fig_gilt_analysis:
-            st.plotly_chart(fig_gilt_analysis, use_container_width=True, key="gilt_market_analysis")
+            st.plotly_chart(fig_gilt_analysis, width='stretch', key="gilt_market_analysis")
         
         # Summary table of highest yielding gilts
         st.subheader("Top 10 Highest Yielding Gilts")
         gilt_summary_table = create_gilt_prices_summary_table(gilt_market_prices)
         if gilt_summary_table is not None:
-            st.dataframe(gilt_summary_table, use_container_width=True, key="gilt_summary_table")
+            st.dataframe(gilt_summary_table, width='stretch', key="gilt_summary_table")
         
         # Comparison chart: BoE official curves vs market prices
         if not boe_yield_curves.empty:
@@ -753,7 +884,7 @@ def show_uk_market_data():
                 fig_comparison = create_gilt_yield_comparison_chart(boe_full_data, gilt_market_prices)
                 
                 if fig_comparison:
-                    st.plotly_chart(fig_comparison, use_container_width=True, key="gilt_boe_comparison")
+                    st.plotly_chart(fig_comparison, width='stretch', key="gilt_boe_comparison")
                 
                 st.info("""
                 💡 **Understanding the Comparison:**
