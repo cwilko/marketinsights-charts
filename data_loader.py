@@ -31,6 +31,20 @@ def filter_data_by_date_range(df: pd.DataFrame, start_date: datetime, end_date: 
     if not pd.api.types.is_datetime64_any_dtype(df['date']):
         df['date'] = pd.to_datetime(df['date'])
     
+    # Handle timezone mismatches - ensure both sides of comparison have consistent timezone handling
+    if df['date'].dt.tz is not None:
+        # DataFrame has timezone-aware dates, make filter dates timezone-aware
+        if start_date.tzinfo is None:
+            start_date = pd.Timestamp(start_date, tz='UTC')
+        if end_date.tzinfo is None:
+            end_date = pd.Timestamp(end_date, tz='UTC')
+    else:
+        # DataFrame has timezone-naive dates, make filter dates timezone-naive
+        if hasattr(start_date, 'tz_localize'):
+            start_date = start_date.tz_localize(None) if start_date.tz is not None else start_date
+        if hasattr(end_date, 'tz_localize'):
+            end_date = end_date.tz_localize(None) if end_date.tz is not None else end_date
+    
     # Filter by date range
     mask = (df['date'] >= start_date) & (df['date'] <= end_date)
     return df[mask].copy()
@@ -726,6 +740,68 @@ def load_uk_bank_rate() -> pd.DataFrame:
         logger.error(f"Error loading UK Bank Rate data: {str(e)}")
         return pd.DataFrame()
 
+@st.cache_data(ttl=CACHE_TTL)
+def load_uk_daily_bank_rate() -> pd.DataFrame:
+    """Load UK Daily Bank Rate data."""
+    query = """
+    SELECT date, rate
+    FROM uk_daily_bank_rate
+    ORDER BY date DESC
+    """
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading UK Daily Bank Rate data: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_uk_daily_bank_rate_aggregated(time_span_days: int) -> pd.DataFrame:
+    """Load aggregated UK Daily Bank Rate data based on time span for better performance."""
+    if time_span_days <= 730:  # 2 years or less - daily data
+        query = """
+        SELECT date, rate
+        FROM uk_daily_bank_rate
+        WHERE date >= CURRENT_DATE - INTERVAL '%s days'
+        ORDER BY date DESC
+        """
+        params = (time_span_days,)
+    elif time_span_days <= 1825:  # 2-5 years - weekly aggregation
+        query = """
+        SELECT 
+            date_trunc('week', date) as date,
+            AVG(rate) as rate
+        FROM uk_daily_bank_rate
+        WHERE date >= CURRENT_DATE - INTERVAL '%s days'
+        GROUP BY date_trunc('week', date)
+        ORDER BY date DESC
+        """
+        params = (time_span_days,)
+    else:  # > 5 years - monthly aggregation
+        query = """
+        SELECT 
+            date_trunc('month', date) as date,
+            AVG(rate) as rate
+        FROM uk_daily_bank_rate
+        WHERE date >= CURRENT_DATE - INTERVAL '%s days'
+        GROUP BY date_trunc('month', date)
+        ORDER BY date DESC
+        """
+        params = (time_span_days,)
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn, params=params)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading UK Daily Bank Rate aggregated data: {str(e)}")
+        return pd.DataFrame()
+
 
 @st.cache_data(ttl=CACHE_TTL)
 def load_boe_yield_curves(key_maturities_only: bool = False) -> pd.DataFrame:
@@ -850,10 +926,18 @@ def load_boe_yield_curves_selective(yield_types: list = None, maturities: list =
 
 @st.cache_data(ttl=CACHE_TTL)
 def load_boe_yield_curves_aggregated_selective(time_span_days: int, yield_types: list = None, maturities: list = None, key_maturities_only: bool = True) -> pd.DataFrame:
-    """Load aggregated BoE yield curve data with selective filters."""
+    """Load aggregated BoE yield curve data with selective filters and date range."""
+    
+    # Calculate date range from time span
+    start_date = datetime.now() - timedelta(days=time_span_days)
+    end_date = datetime.now()
     
     # Build WHERE clause filters  
     filters = []
+    
+    # Date range filter
+    filters.append(f"date >= '{start_date.date()}'")
+    filters.append(f"date <= '{end_date.date()}'")
     
     # Yield type filter
     if yield_types:
@@ -870,14 +954,19 @@ def load_boe_yield_curves_aggregated_selective(time_span_days: int, yield_types:
         filters.append(f"maturity_years IN {maturity_list}")
     
     # Combine filters
-    where_clause = "WHERE " + " AND ".join(filters) if filters else "WHERE 1=1"
+    where_clause = "WHERE " + " AND ".join(filters)
     
-    if time_span_days <= 730:  # 2 years or less - daily data
-        return load_boe_yield_curves_selective(yield_types=yield_types, maturities=maturities, key_maturities_only=key_maturities_only)
-    elif time_span_days <= 1825:  # 2-5 years - weekly aggregation
+    # Determine aggregation level based on time span
+    aggregation_level = calculate_aggregation_level(start_date, end_date)
+    
+    if aggregation_level == 'daily':
+        # Use selective function with date filtering
+        df = load_boe_yield_curves_selective(yield_types=yield_types, maturities=maturities, key_maturities_only=key_maturities_only)
+        return filter_data_by_date_range(df, start_date, end_date)
+    elif aggregation_level == 'weekly':
         query = f"""
         SELECT 
-            date_trunc('week', date) as date,
+            date_trunc('week', date) + interval '6 days' as date,
             maturity_years,
             AVG(yield_rate) as yield_rate,
             yield_type
@@ -886,10 +975,10 @@ def load_boe_yield_curves_aggregated_selective(time_span_days: int, yield_types:
         GROUP BY date_trunc('week', date), maturity_years, yield_type
         ORDER BY date DESC, yield_type, maturity_years
         """
-    else:  # > 5 years - monthly aggregation
+    else:  # monthly
         query = f"""
         SELECT 
-            date_trunc('month', date) as date,
+            date_trunc('month', date) + interval '1 month' - interval '1 day' as date,
             maturity_years,
             AVG(yield_rate) as yield_rate,
             yield_type
@@ -1133,4 +1222,382 @@ def load_corporate_bond_prices_latest() -> pd.DataFrame:
         return df
     except Exception as e:
         logger.error(f"Error loading latest corporate bond prices data: {str(e)}")
+        return pd.DataFrame()
+
+# ETF Data Loading Functions
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_etf_nav_history(etf_tickers: list = None, start_date: datetime = None, end_date: datetime = None) -> pd.DataFrame:
+    """Load ETF NAV historical data with optional filtering."""
+    where_conditions = []
+    
+    if etf_tickers:
+        ticker_list = "', '".join(etf_tickers)
+        where_conditions.append(f"etf_ticker IN ('{ticker_list}')")
+    
+    if start_date:
+        where_conditions.append(f"date >= '{start_date.strftime('%Y-%m-%d')}'")
+    
+    if end_date:
+        where_conditions.append(f"date <= '{end_date.strftime('%Y-%m-%d')}'")
+    
+    where_clause = "WHERE " + " AND ".join(where_conditions) if where_conditions else ""
+    
+    query = f"""
+    SELECT 
+        date, etf_ticker, nav, currency, data_source
+    FROM etf_nav_history
+    {where_clause}
+    ORDER BY etf_ticker, date DESC
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading ETF NAV history: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_etf_price_history(etf_tickers: list = None, start_date: datetime = None, end_date: datetime = None) -> pd.DataFrame:
+    """Load ETF price historical data from investing.com."""
+    where_conditions = []
+    
+    if etf_tickers:
+        ticker_list = "', '".join(etf_tickers)
+        where_conditions.append(f"etf_ticker IN ('{ticker_list}')")
+    
+    if start_date:
+        where_conditions.append(f"date >= '{start_date.strftime('%Y-%m-%d')}'")
+    
+    if end_date:
+        where_conditions.append(f"date <= '{end_date.strftime('%Y-%m-%d')}'")
+    
+    where_clause = "WHERE " + " AND ".join(where_conditions) if where_conditions else ""
+    
+    query = f"""
+    SELECT 
+        date, etf_ticker, symbol, open_price, high_price, low_price, close_price,
+        currency, provider, data_source
+    FROM etf_price_history
+    {where_clause}
+    ORDER BY etf_ticker, date DESC
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading ETF price history: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_etf_latest_data(etf_tickers: list = None) -> pd.DataFrame:
+    """Load latest ETF data combining NAV and market trading price information."""
+    ticker_filter = ""
+    if etf_tickers:
+        ticker_list = "', '".join(etf_tickers)
+        ticker_filter = f"WHERE n.etf_ticker IN ('{ticker_list}')"
+    
+    query = f"""
+    WITH latest_nav AS (
+        SELECT DISTINCT etf_ticker, 
+               FIRST_VALUE(date) OVER (PARTITION BY etf_ticker ORDER BY date DESC) as latest_nav_date,
+               FIRST_VALUE(nav) OVER (PARTITION BY etf_ticker ORDER BY date DESC) as latest_nav,
+               FIRST_VALUE(data_source) OVER (PARTITION BY etf_ticker ORDER BY date DESC) as nav_source
+        FROM etf_nav_history
+    ),
+    latest_price AS (
+        SELECT DISTINCT etf_ticker,
+               FIRST_VALUE(date) OVER (PARTITION BY etf_ticker ORDER BY date DESC) as latest_price_date,
+               FIRST_VALUE(close_price) OVER (PARTITION BY etf_ticker ORDER BY date DESC) as latest_close_price,
+               FIRST_VALUE(provider) OVER (PARTITION BY etf_ticker ORDER BY date DESC) as price_provider
+        FROM etf_price_history
+    )
+    SELECT 
+        n.etf_ticker,
+        n.latest_nav_date,
+        n.latest_nav,
+        n.nav_source,
+        p.latest_price_date,
+        p.latest_close_price,
+        p.price_provider,
+        CASE 
+            WHEN p.latest_close_price IS NOT NULL AND n.latest_nav > 0
+            THEN ((p.latest_close_price - n.latest_nav) / n.latest_nav) * 100
+            ELSE NULL 
+        END as premium_discount_pct,
+        p.latest_close_price as current_market_price
+    FROM latest_nav n
+    LEFT JOIN latest_price p ON n.etf_ticker = p.etf_ticker
+    {ticker_filter}
+    ORDER BY n.etf_ticker
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        if not df.empty:
+            df['latest_nav_date'] = pd.to_datetime(df['latest_nav_date'])
+            df['latest_price_date'] = pd.to_datetime(df['latest_price_date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading latest ETF data: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_etf_arbitrage_opportunities() -> pd.DataFrame:
+    """Load ETF arbitrage opportunities based on premium/discount thresholds using trading prices."""
+    query = """
+    WITH latest_nav AS (
+        SELECT DISTINCT etf_ticker,
+               FIRST_VALUE(date) OVER (PARTITION BY etf_ticker ORDER BY date DESC) as latest_nav_date,
+               FIRST_VALUE(nav) OVER (PARTITION BY etf_ticker ORDER BY date DESC) as latest_nav,
+               FIRST_VALUE(data_source) OVER (PARTITION BY etf_ticker ORDER BY date DESC) as nav_source
+        FROM etf_nav_history
+    ),
+    latest_price AS (
+        SELECT DISTINCT etf_ticker,
+               FIRST_VALUE(date) OVER (PARTITION BY etf_ticker ORDER BY date DESC) as latest_price_date,
+               FIRST_VALUE(close_price) OVER (PARTITION BY etf_ticker ORDER BY date DESC) as latest_close_price,
+               FIRST_VALUE(provider) OVER (PARTITION BY etf_ticker ORDER BY date DESC) as price_provider
+        FROM etf_price_history
+    )
+    SELECT 
+        n.etf_ticker,
+        GREATEST(n.latest_nav_date, p.latest_price_date) as latest_date,
+        n.latest_nav,
+        p.latest_close_price as latest_market_price,
+        ((p.latest_close_price - n.latest_nav) / n.latest_nav) * 100 as premium_discount_pct,
+        CONCAT(n.nav_source, ' + ', p.price_provider) as data_source,
+        CASE 
+            WHEN ((p.latest_close_price - n.latest_nav) / n.latest_nav) * 100 > 0.5 THEN 'SELL - Premium > 0.5%'
+            WHEN ((p.latest_close_price - n.latest_nav) / n.latest_nav) * 100 < -0.5 THEN 'BUY - Discount > 0.5%'
+            ELSE 'HOLD - Fair Value'
+        END as trading_signal,
+        CASE 
+            WHEN ABS(((p.latest_close_price - n.latest_nav) / n.latest_nav) * 100) > 0.5 THEN 'HIGH'
+            WHEN ABS(((p.latest_close_price - n.latest_nav) / n.latest_nav) * 100) > 0.3 THEN 'MEDIUM'
+            ELSE 'LOW'
+        END as opportunity_level
+    FROM latest_nav n
+    INNER JOIN latest_price p ON n.etf_ticker = p.etf_ticker
+    WHERE n.latest_nav > 0 AND p.latest_close_price IS NOT NULL
+    ORDER BY ABS(((p.latest_close_price - n.latest_nav) / n.latest_nav) * 100) DESC
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        if not df.empty:
+            df['latest_date'] = pd.to_datetime(df['latest_date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading ETF arbitrage opportunities: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_etf_combined_data(etf_tickers: list = None, start_date: datetime = None, end_date: datetime = None) -> pd.DataFrame:
+    """Load combined ETF data with NAV from providers and market prices from investing.com for premium/discount analysis."""
+    where_conditions = []
+    
+    if etf_tickers:
+        ticker_list = "', '".join(etf_tickers)
+        where_conditions.append(f"n.etf_ticker IN ('{ticker_list}')")
+    
+    if start_date:
+        where_conditions.append(f"n.date >= '{start_date.strftime('%Y-%m-%d')}'")
+        where_conditions.append(f"p.date >= '{start_date.strftime('%Y-%m-%d')}'")
+    
+    if end_date:
+        where_conditions.append(f"n.date <= '{end_date.strftime('%Y-%m-%d')}'")
+        where_conditions.append(f"p.date <= '{end_date.strftime('%Y-%m-%d')}'")
+    
+    where_clause = "WHERE " + " AND ".join(where_conditions) if where_conditions else ""
+    
+    query = f"""
+    SELECT 
+        n.date,
+        n.etf_ticker,
+        n.nav,
+        p.close_price as market_price,
+        n.currency,
+        n.data_source as nav_source,
+        p.provider as price_provider,
+        CASE 
+            WHEN p.close_price IS NOT NULL AND n.nav > 0
+            THEN ((p.close_price - n.nav) / n.nav) * 100
+            ELSE NULL 
+        END as premium_discount_pct
+    FROM etf_nav_history n
+    INNER JOIN etf_price_history p ON n.etf_ticker = p.etf_ticker AND n.date = p.date
+    {where_clause}
+    ORDER BY n.etf_ticker, n.date DESC
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading combined ETF data: {str(e)}")
+        return pd.DataFrame()
+
+# German Yield Data Loading Functions
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_german_bund_yields(key_maturities_only: bool = False) -> pd.DataFrame:
+    """Load German Bund yield curve data from Bundesbank."""
+    # Define key maturities for performance optimization
+    key_maturities = [2.0, 5.0, 10.0, 30.0] if key_maturities_only else None
+    
+    maturity_filter = ""
+    if key_maturities:
+        maturity_list = ', '.join([str(m) for m in key_maturities])
+        maturity_filter = f"AND maturity_years IN ({maturity_list})"
+    
+    limit_clause = f"LIMIT {MAX_TIMESERIES_RECORDS}" if key_maturities_only else ""
+    
+    query = f"""
+    SELECT date, maturity_years, yield_rate, data_source
+    FROM german_bund_yields
+    WHERE 1=1 {maturity_filter}
+    ORDER BY date DESC, maturity_years
+    {limit_clause}
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading German Bund yields: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_german_bund_yields_aggregated(time_span_days: int, key_maturities_only: bool = True) -> pd.DataFrame:
+    """Load German Bund yields with appropriate aggregation based on time span."""
+    aggregation_level = calculate_aggregation_level(
+        datetime.now() - timedelta(days=time_span_days), 
+        datetime.now()
+    )
+    
+    # Define key maturities for performance
+    key_maturities = [2.0, 5.0, 10.0, 30.0] if key_maturities_only else None
+    
+    maturity_filter = ""
+    if key_maturities:
+        maturity_list = ', '.join([str(m) for m in key_maturities])
+        maturity_filter = f"AND maturity_years IN ({maturity_list})"
+    
+    start_date = datetime.now() - timedelta(days=time_span_days)
+    end_date = datetime.now()
+    
+    if aggregation_level == 'daily':
+        query = """
+        SELECT date, maturity_years, yield_rate, data_source
+        FROM german_bund_yields
+        WHERE date >= %s AND date <= %s {maturity_filter}
+        ORDER BY date DESC, maturity_years
+        """.format(maturity_filter=maturity_filter)
+    elif aggregation_level == 'weekly':
+        query = """
+        SELECT 
+            date_trunc('week', date) + interval '6 days' as date,
+            maturity_years,
+            AVG(yield_rate) as yield_rate,
+            data_source
+        FROM german_bund_yields
+        WHERE date >= %s AND date <= %s {maturity_filter}
+        GROUP BY date_trunc('week', date), maturity_years, data_source
+        ORDER BY date DESC, maturity_years
+        """.format(maturity_filter=maturity_filter)
+    else:  # monthly
+        query = """
+        SELECT 
+            date_trunc('month', date) + interval '1 month' - interval '1 day' as date,
+            maturity_years,
+            AVG(yield_rate) as yield_rate,
+            data_source
+        FROM german_bund_yields
+        WHERE date >= %s AND date <= %s {maturity_filter}
+        GROUP BY date_trunc('month', date), maturity_years, data_source
+        ORDER BY date DESC, maturity_years
+        """.format(maturity_filter=maturity_filter)
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn, params=(start_date, end_date))
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading aggregated German Bund yields: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_german_bund_yields_selective(maturities: list = None, key_maturities_only: bool = False) -> pd.DataFrame:
+    """Load German Bund yields for specific maturities."""
+    if maturities is None:
+        maturities = [2.0, 5.0, 10.0, 30.0] if key_maturities_only else None
+    
+    maturity_filter = ""
+    if maturities:
+        maturity_list = ', '.join([str(m) for m in maturities])
+        maturity_filter = f"AND maturity_years IN ({maturity_list})"
+    
+    limit_clause = f"LIMIT {MAX_TIMESERIES_RECORDS}" if key_maturities_only else ""
+    
+    query = f"""
+    SELECT date, maturity_years, yield_rate, data_source
+    FROM german_bund_yields
+    WHERE 1=1 {maturity_filter}
+    ORDER BY date DESC, maturity_years
+    {limit_clause}
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading selective German Bund yields: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_german_bund_yields_latest() -> pd.DataFrame:
+    """Load latest German Bund yield curve data."""
+    query = """
+    WITH latest_date AS (
+        SELECT MAX(date) as max_date
+        FROM german_bund_yields
+    )
+    SELECT g.date, g.maturity_years, g.yield_rate, g.data_source
+    FROM german_bund_yields g
+    INNER JOIN latest_date ld ON g.date = ld.max_date
+    ORDER BY g.maturity_years
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading latest German Bund yields: {str(e)}")
         return pd.DataFrame()

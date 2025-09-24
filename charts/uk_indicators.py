@@ -183,7 +183,7 @@ def create_boe_yield_curves_comprehensive(df: pd.DataFrame):
             fig.add_trace(
                 go.Scatter(
                     x=type_data['maturity_years'],
-                    y=type_data['yield_rate'],
+                    y=type_data['yield_rate'] * 100,  # Convert decimal to percentage
                     mode='lines+markers',
                     name=f'{yield_type.title()} Yields',
                     line=dict(color=yield_type_colors[yield_type], width=2.5),
@@ -233,7 +233,7 @@ def create_boe_yield_curve_single_type(df: pd.DataFrame, yield_type: str = 'nomi
     fig.add_trace(
         go.Scatter(
             x=latest_yields['maturity_years'],
-            y=latest_yields['yield_rate'],
+            y=latest_yields['yield_rate'] * 100,  # Convert decimal to percentage
             mode='lines+markers',
             name=f'{yield_type.title()} Yield Curve',
             line=dict(color=PRIMARY_COLOR, width=3),
@@ -290,7 +290,7 @@ def create_boe_historical_yields_chart(df: pd.DataFrame, yield_type: str = 'nomi
             fig.add_trace(
                 go.Scatter(
                     x=maturity_data['date'],
-                    y=maturity_data['yield_rate'],
+                    y=maturity_data['yield_rate'] * 100,  # Convert decimal to percentage
                     mode='lines',
                     name=f'{maturity_label} {yield_type.title()}',
                     line=dict(color=color, width=2)
@@ -421,6 +421,30 @@ def create_gilt_market_prices_chart(df: pd.DataFrame):
     )
     
     # 1. Yield curve (YTM vs maturity)
+    # Create custom hover text with bond identifiers
+    hover_text_yield = []
+    for _, bond in latest_data.iterrows():
+        bond_name = bond['bond_name'][:30]  # Truncate long names
+        
+        # Add bond identifiers if available
+        isin = bond.get('isin', '')
+        short_code = bond.get('short_code', '')
+        combined_id = bond.get('combined_id', '')
+        
+        hover_info = f"<b>{bond_name}</b><br>Maturity: {bond['years_to_maturity']:.1f} years<br>YTM: {bond['ytm']*100:.2f}%"
+        
+        # Add identifier information if available
+        if combined_id:
+            hover_info += f"<br>ID: {combined_id}"
+        elif isin and short_code:
+            hover_info += f"<br>ISIN: {isin}<br>Code: {short_code}"
+        elif isin:
+            hover_info += f"<br>ISIN: {isin}"
+        elif short_code:
+            hover_info += f"<br>Code: {short_code}"
+            
+        hover_text_yield.append(hover_info)
+    
     fig.add_trace(
         go.Scatter(
             x=latest_data['years_to_maturity'],
@@ -429,13 +453,61 @@ def create_gilt_market_prices_chart(df: pd.DataFrame):
             name='Gilt Yield Curve',
             line=dict(color=PRIMARY_COLOR, width=3),
             marker=dict(size=6),
-            text=latest_data['bond_name'].str.slice(0, 30),  # Truncate long names
-            hovertemplate='<b>%{text}</b><br>Maturity: %{x:.1f} years<br>YTM: %{y:.2f}%<extra></extra>'
+            text=hover_text_yield,
+            hovertemplate='%{text}<extra></extra>'
         ),
         row=1, col=1
     )
     
     # 2. Clean vs Dirty prices
+    # Create hover text for clean prices
+    hover_text_clean = []
+    for _, bond in latest_data.iterrows():
+        bond_name = bond['bond_name'][:30]
+        
+        # Add bond identifiers if available
+        isin = bond.get('isin', '')
+        short_code = bond.get('short_code', '')
+        combined_id = bond.get('combined_id', '')
+        
+        hover_info = f"<b>{bond_name}</b><br>Maturity: {bond['years_to_maturity']:.1f} years<br>Clean Price: £{bond['clean_price']:.2f}"
+        
+        # Add identifier information if available
+        if combined_id:
+            hover_info += f"<br>ID: {combined_id}"
+        elif isin and short_code:
+            hover_info += f"<br>ISIN: {isin}<br>Code: {short_code}"
+        elif isin:
+            hover_info += f"<br>ISIN: {isin}"
+        elif short_code:
+            hover_info += f"<br>Code: {short_code}"
+            
+        hover_text_clean.append(hover_info)
+    
+    # Create hover text for dirty prices
+    hover_text_dirty = []
+    for _, bond in latest_data.iterrows():
+        bond_name = bond['bond_name'][:30]
+        
+        # Add bond identifiers if available
+        isin = bond.get('isin', '')
+        short_code = bond.get('short_code', '')
+        combined_id = bond.get('combined_id', '')
+        
+        hover_info = f"<b>{bond_name}</b><br>Maturity: {bond['years_to_maturity']:.1f} years<br>Dirty Price: £{bond['dirty_price']:.2f}"
+        
+        # Add identifier information if available
+        if combined_id:
+            hover_info += f"<br>ID: {combined_id}"
+        elif isin and short_code:
+            hover_info += f"<br>ISIN: {isin}<br>Code: {short_code}"
+        elif isin:
+            hover_info += f"<br>ISIN: {isin}"
+        elif short_code:
+            hover_info += f"<br>Code: {short_code}"
+            
+        hover_text_dirty.append(hover_info)
+    
     fig.add_trace(
         go.Scatter(
             x=latest_data['years_to_maturity'],
@@ -443,8 +515,8 @@ def create_gilt_market_prices_chart(df: pd.DataFrame):
             mode='markers',
             name='Clean Price',
             marker=dict(color=PRIMARY_COLOR, size=8, symbol='circle'),
-            text=latest_data['bond_name'].str.slice(0, 30),
-            hovertemplate='<b>%{text}</b><br>Maturity: %{x:.1f} years<br>Clean Price: £%{y:.2f}<extra></extra>'
+            text=hover_text_clean,
+            hovertemplate='%{text}<extra></extra>'
         ),
         row=1, col=2
     )
@@ -456,13 +528,37 @@ def create_gilt_market_prices_chart(df: pd.DataFrame):
             mode='markers',
             name='Dirty Price',
             marker=dict(color=SECONDARY_COLOR, size=8, symbol='diamond'),
-            text=latest_data['bond_name'].str.slice(0, 30),
-            hovertemplate='<b>%{text}</b><br>Maturity: %{x:.1f} years<br>Dirty Price: £%{y:.2f}<extra></extra>'
+            text=hover_text_dirty,
+            hovertemplate='%{text}<extra></extra>'
         ),
         row=1, col=2
     )
     
     # 3. After-tax vs pre-tax YTM
+    # Create hover text for tax impact
+    hover_text_tax = []
+    for _, bond in latest_data.iterrows():
+        bond_name = bond['bond_name'][:30]
+        
+        # Add bond identifiers if available
+        isin = bond.get('isin', '')
+        short_code = bond.get('short_code', '')
+        combined_id = bond.get('combined_id', '')
+        
+        hover_info = f"<b>{bond_name}</b><br>Pre-tax YTM: {bond['ytm']*100:.2f}%<br>After-tax YTM: {bond['after_tax_ytm']*100:.2f}%"
+        
+        # Add identifier information if available
+        if combined_id:
+            hover_info += f"<br>ID: {combined_id}"
+        elif isin and short_code:
+            hover_info += f"<br>ISIN: {isin}<br>Code: {short_code}"
+        elif isin:
+            hover_info += f"<br>ISIN: {isin}"
+        elif short_code:
+            hover_info += f"<br>Code: {short_code}"
+            
+        hover_text_tax.append(hover_info)
+    
     fig.add_trace(
         go.Scatter(
             x=latest_data['ytm'] * 100,
@@ -476,8 +572,8 @@ def create_gilt_market_prices_chart(df: pd.DataFrame):
                 showscale=True,
                 colorbar=dict(title="Years to Maturity", x=0.48, len=0.4)
             ),
-            text=latest_data['bond_name'].str.slice(0, 30),
-            hovertemplate='<b>%{text}</b><br>Pre-tax YTM: %{x:.2f}%<br>After-tax YTM: %{y:.2f}%<extra></extra>'
+            text=hover_text_tax,
+            hovertemplate='%{text}<extra></extra>'
         ),
         row=2, col=1
     )
@@ -492,6 +588,30 @@ def create_gilt_market_prices_chart(df: pd.DataFrame):
     )
     
     # 4. Yield vs maturity scatter with coupon rate coloring
+    # Create hover text for coupon scatter
+    hover_text_coupon = []
+    for _, bond in latest_data.iterrows():
+        bond_name = bond['bond_name'][:30]
+        
+        # Add bond identifiers if available
+        isin = bond.get('isin', '')
+        short_code = bond.get('short_code', '')
+        combined_id = bond.get('combined_id', '')
+        
+        hover_info = f"<b>{bond_name}</b><br>Maturity: {bond['years_to_maturity']:.1f} years<br>YTM: {bond['ytm']*100:.2f}%<br>Coupon: {bond['coupon_rate']*100:.2f}%"
+        
+        # Add identifier information if available
+        if combined_id:
+            hover_info += f"<br>ID: {combined_id}"
+        elif isin and short_code:
+            hover_info += f"<br>ISIN: {isin}<br>Code: {short_code}"
+        elif isin:
+            hover_info += f"<br>ISIN: {isin}"
+        elif short_code:
+            hover_info += f"<br>Code: {short_code}"
+            
+        hover_text_coupon.append(hover_info)
+    
     fig.add_trace(
         go.Scatter(
             x=latest_data['years_to_maturity'],
@@ -505,8 +625,8 @@ def create_gilt_market_prices_chart(df: pd.DataFrame):
                 showscale=True,
                 colorbar=dict(title="Coupon Rate (%)", x=1.02, len=0.4)
             ),
-            text=latest_data['bond_name'].str.slice(0, 30),
-            hovertemplate='<b>%{text}</b><br>Maturity: %{x:.1f} years<br>YTM: %{y:.2f}%<br>Coupon: %{marker.color:.2f}%<extra></extra>'
+            text=hover_text_coupon,
+            hovertemplate='%{text}<extra></extra>'
         ),
         row=2, col=2
     )
@@ -806,7 +926,7 @@ def create_gilt_yield_comparison_chart(boe_df: pd.DataFrame, gilt_df: pd.DataFra
     fig.add_trace(
         go.Scatter(
             x=boe_data['maturity_years'],
-            y=boe_data['yield_rate'],
+            y=boe_data['yield_rate'] * 100,  # Convert decimal to percentage
             mode='lines+markers',
             name='BoE Official (Nominal)',
             line=dict(color=PRIMARY_COLOR, width=3),
@@ -866,6 +986,33 @@ def create_comprehensive_bond_market_chart(gilt_df: pd.DataFrame, index_linked_d
     # 1. Combined yield curves
     if not gilt_df.empty:
         gilt_latest = gilt_df[gilt_df['scraped_date'] == gilt_df['scraped_date'].max()].sort_values('years_to_maturity')
+        
+        # Create custom hover text with bond identifiers for government gilts
+        gilt_hover_text = []
+        for _, bond in gilt_latest.iterrows():
+            bond_name = bond.get('bond_name', 'Government Gilt')[:30]
+            
+            # Add bond identifiers if available (handle NaN values)
+            isin = bond.get('isin', '')
+            short_code = bond.get('short_code', '')
+            combined_id = bond.get('combined_id', '')
+            
+            # Convert NaN to empty string
+            if pd.isna(isin):
+                isin = ''
+            if pd.isna(short_code):
+                short_code = ''
+            if pd.isna(combined_id):
+                combined_id = ''
+            
+            hover_info = f"{bond_name}<br>Maturity: {bond['years_to_maturity']:.1f} years<br>YTM: {bond['ytm']*100:.2f}%"
+            
+            # Add short code if available
+            if short_code:
+                hover_info += f"<br>Code: {short_code}"
+                
+            gilt_hover_text.append(hover_info)
+        
         fig.add_trace(
             go.Scatter(
                 x=gilt_latest['years_to_maturity'],
@@ -874,13 +1021,41 @@ def create_comprehensive_bond_market_chart(gilt_df: pd.DataFrame, index_linked_d
                 name='Government Gilts',
                 line=dict(color=colors['government'], width=3),
                 marker=dict(size=6),
-                hovertemplate='Maturity: %{x:.1f} years<br>YTM: %{y:.2f}%<extra></extra>'
+                text=gilt_hover_text,
+                hovertemplate='%{text}<extra></extra>'
             ),
             row=1, col=1
         )
     
     if not index_linked_df.empty:
         il_latest = index_linked_df[index_linked_df['scraped_date'] == index_linked_df['scraped_date'].max()].sort_values('years_to_maturity')
+        
+        # Create custom hover text with bond identifiers for index-linked gilts
+        il_hover_text = []
+        for _, bond in il_latest.iterrows():
+            bond_name = bond.get('bond_name', 'Index-Linked Gilt')[:30]
+            
+            # Add bond identifiers if available (handle NaN values)
+            isin = bond.get('isin', '')
+            short_code = bond.get('short_code', '')
+            combined_id = bond.get('combined_id', '')
+            
+            # Convert NaN to empty string
+            if pd.isna(isin):
+                isin = ''
+            if pd.isna(short_code):
+                short_code = ''
+            if pd.isna(combined_id):
+                combined_id = ''
+            
+            hover_info = f"{bond_name}<br>Maturity: {bond['years_to_maturity']:.1f} years<br>Real Yield: {bond['real_yield']*100:.2f}%"
+            
+            # Add short code if available
+            if short_code:
+                hover_info += f"<br>Code: {short_code}"
+                
+            il_hover_text.append(hover_info)
+        
         fig.add_trace(
             go.Scatter(
                 x=il_latest['years_to_maturity'],
@@ -889,13 +1064,44 @@ def create_comprehensive_bond_market_chart(gilt_df: pd.DataFrame, index_linked_d
                 name='Index-Linked Gilts',
                 line=dict(color=colors['index_linked'], width=3),
                 marker=dict(size=6),
-                hovertemplate='Maturity: %{x:.1f} years<br>Real Yield: %{y:.2f}%<extra></extra>'
+                text=il_hover_text,
+                hovertemplate='%{text}<extra></extra>'
             ),
             row=1, col=1
         )
     
     if not corporate_df.empty:
         corp_latest = corporate_df[corporate_df['scraped_date'] == corporate_df['scraped_date'].max()].sort_values('years_to_maturity')
+        
+        # Create custom hover text with bond names and identifiers
+        hover_text = []
+        for _, bond in corp_latest.iterrows():
+            company = bond.get('company_name', 'Unknown Company')
+            bond_name = bond.get('bond_name', 'Unknown Bond')
+            # Use company name if available, otherwise use bond name
+            display_name = company if company != 'Unknown Company' else bond_name
+            
+            # Add bond identifiers if available (handle NaN values)
+            isin = bond.get('isin', '')
+            short_code = bond.get('short_code', '')
+            combined_id = bond.get('combined_id', '')
+            
+            # Convert NaN to empty string
+            if pd.isna(isin):
+                isin = ''
+            if pd.isna(short_code):
+                short_code = ''
+            if pd.isna(combined_id):
+                combined_id = ''
+            
+            hover_info = f"{display_name}<br>Maturity: {bond['years_to_maturity']:.1f} years<br>YTM: {bond['ytm']*100:.2f}%"
+            
+            # Add short code if available
+            if short_code:
+                hover_info += f"<br>Code: {short_code}"
+                
+            hover_text.append(hover_info)
+        
         fig.add_trace(
             go.Scatter(
                 x=corp_latest['years_to_maturity'],
@@ -903,7 +1109,8 @@ def create_comprehensive_bond_market_chart(gilt_df: pd.DataFrame, index_linked_d
                 mode='markers',
                 name='Corporate Bonds',
                 marker=dict(color=colors['corporate'], size=8, symbol='diamond'),
-                hovertemplate='Maturity: %{x:.1f} years<br>YTM: %{y:.2f}%<extra></extra>'
+                text=hover_text,
+                hovertemplate='%{text}<extra></extra>'
             ),
             row=1, col=1
         )
@@ -915,6 +1122,7 @@ def create_comprehensive_bond_market_chart(gilt_df: pd.DataFrame, index_linked_d
         
         credit_spreads = []
         maturities = []
+        spread_hover_text = []
         
         for _, corp_bond in corp_latest.iterrows():
             # Find nearest gilt by maturity
@@ -925,6 +1133,30 @@ def create_comprehensive_bond_market_chart(gilt_df: pd.DataFrame, index_linked_d
             spread = (corp_bond['ytm'] - nearest_gilt['ytm']) * 10000  # Convert to basis points
             credit_spreads.append(spread)
             maturities.append(corp_bond['years_to_maturity'])
+            
+            # Create hover text with bond name and identifiers
+            company = corp_bond.get('company_name', 'Unknown Company')
+            bond_name = corp_bond.get('bond_name', 'Unknown Bond')
+            display_name = company if company != 'Unknown Company' else bond_name
+            
+            # Add bond identifiers if available
+            isin = corp_bond.get('isin', '')
+            short_code = corp_bond.get('short_code', '')
+            combined_id = corp_bond.get('combined_id', '')
+            
+            spread_info = f"{display_name}<br>Maturity: {corp_bond['years_to_maturity']:.1f} years<br>Credit Spread: {spread:.0f} bps"
+            
+            # Add identifier information if available
+            if combined_id:
+                spread_info += f"<br>ID: {combined_id}"
+            elif isin and short_code:
+                spread_info += f"<br>ISIN: {isin}<br>Code: {short_code}"
+            elif isin:
+                spread_info += f"<br>ISIN: {isin}"
+            elif short_code:
+                spread_info += f"<br>Code: {short_code}"
+                
+            spread_hover_text.append(spread_info)
         
         fig.add_trace(
             go.Scatter(
@@ -933,7 +1165,8 @@ def create_comprehensive_bond_market_chart(gilt_df: pd.DataFrame, index_linked_d
                 mode='markers',
                 name='Credit Spread',
                 marker=dict(color=colors['corporate'], size=10),
-                hovertemplate='Maturity: %{x:.1f} years<br>Credit Spread: %{y:.0f} bps<extra></extra>'
+                text=spread_hover_text,
+                hovertemplate='%{text}<extra></extra>'
             ),
             row=1, col=2
         )

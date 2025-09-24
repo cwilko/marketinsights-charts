@@ -16,12 +16,14 @@ from data_loader import (
     load_fed_funds_daily, load_fed_funds_daily_aggregated, load_fed_funds_monthly, load_unemployment_rate,
     load_sp500, load_sp500_aggregated, load_vix, load_vix_aggregated, load_treasury_yields, load_treasury_yields_aggregated, load_cpi, load_gdp, load_pe_ratios,
     get_latest_metrics, get_uk_latest_metrics, filter_data_by_date_range, calculate_aggregation_level, optimize_for_charting,
-    load_uk_cpi, load_uk_unemployment, load_uk_gdp, load_uk_bank_rate,
+    load_uk_cpi, load_uk_unemployment, load_uk_gdp, load_uk_bank_rate, load_uk_daily_bank_rate, load_uk_daily_bank_rate_aggregated,
     load_boe_yield_curves, load_boe_yield_curves_aggregated, load_boe_yield_curves_latest, 
     load_boe_yield_curves_selective, load_boe_yield_curves_aggregated_selective, load_ftse_100,
     load_gilt_market_prices, load_gilt_market_prices_latest,
     load_index_linked_gilt_prices, load_index_linked_gilt_prices_latest,
     load_corporate_bond_prices, load_corporate_bond_prices_latest,
+    load_etf_nav_history, load_etf_price_history, load_etf_latest_data, load_etf_arbitrage_opportunities, load_etf_combined_data,
+    load_german_bund_yields, load_german_bund_yields_aggregated, load_german_bund_yields_selective, load_german_bund_yields_latest,
     get_database_connection
 )
 from charts.economic_indicators import (
@@ -42,6 +44,17 @@ from charts.uk_indicators import (
     create_breakeven_current_levels_chart, create_breakeven_trading_opportunities,
     create_comprehensive_bond_market_chart
 )
+from charts.etf_analysis import (
+    create_etf_premium_discount_chart, create_etf_performance_comparison_chart,
+    create_etf_arbitrage_opportunities_table, create_etf_summary_metrics,
+    create_etf_trading_signals_chart, create_cross_etf_analysis_chart
+)
+from charts.cross_market import (
+    create_cross_market_yield_comparison, create_cross_market_spreads_chart,
+    create_yield_curve_shapes_comparison, create_arbitrage_opportunities_table,
+    create_policy_rate_divergence_chart
+)
+from ytm_calculator import create_ytm_calculator_page
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -63,7 +76,7 @@ def main():
     st.sidebar.title("Navigation")
     page = st.sidebar.selectbox(
         "Choose a page:",
-        ["Overview", "Economic Indicators", "Market Data", "UK Economic Indicators", "UK Market Data", "Data Status"]
+        ["Overview", "Economic Indicators", "Market Data", "UK Economic Indicators", "UK Market Data", "Cross-Market Analysis", "ETF Analysis", "YTM Calculator", "Data Status"]
     )
     
     # Date range controls
@@ -111,6 +124,12 @@ def main():
         show_uk_economic_indicators()
     elif page == "UK Market Data":
         show_uk_market_data()
+    elif page == "Cross-Market Analysis":
+        show_cross_market_analysis()
+    elif page == "ETF Analysis":
+        show_etf_analysis()
+    elif page == "YTM Calculator":
+        create_ytm_calculator_page()
     elif page == "Data Status":
         show_data_status()
 
@@ -403,7 +422,9 @@ def show_data_status():
         ("FTSE 100 Index", "ftse_100_index", "date"),
         ("Gilt Market Prices", "gilt_market_prices", "scraped_date"),
         ("Index-Linked Gilt Prices", "index_linked_gilt_prices", "scraped_date"),
-        ("Corporate Bond Prices", "corporate_bond_prices", "scraped_date")
+        ("Corporate Bond Prices", "corporate_bond_prices", "scraped_date"),
+        ("ETF NAV History", "etf_nav_history", "date"),
+        ("ETF Price History", "etf_price_history", "date")
     ]
     
     with st.spinner("Checking data status..."):
@@ -444,6 +465,7 @@ def show_data_status():
                 
                 status_data.append({
                     "Data Source": display_name,
+                    "Database Table": table_name,
                     "Status": status,
                     "Records": record_count,
                     "Earliest Date": earliest_date,
@@ -488,7 +510,7 @@ def show_uk_economic_indicators():
     st.header("🇬🇧 UK Economic Indicators")
     
     # UK Bank Rate
-    st.subheader("UK Bank Rate")
+    st.subheader("UK Bank Rate (Monthly)")
     with st.spinner("Loading UK Bank Rate data..."):
         uk_bank_rate = load_uk_bank_rate()
         
@@ -923,6 +945,417 @@ def show_uk_market_data():
     else:
         st.info("No gilt market price data available - please check data collection status")
         st.write("💡 Gilt market prices are collected daily via the Airflow pipeline from Hargreaves Lansdown broker.")
+
+def show_etf_analysis():
+    """Display ETF analysis page implementing strategies from Gilt Market Analysis Guide."""
+    st.header("📈 ETF Analysis & Arbitrage Opportunities")
+    
+    st.markdown("""
+    **UK Gilt ETF Arbitrage Strategies** - Based on your Gilt Market Analysis Guide
+    
+    This page implements ETF arbitrage analysis for:
+    - **IGLT**: iShares Core UK Gilts UCITS ETF (Broad gilt market exposure)
+    - **VGOV**: Vanguard UK Gilt UCITS ETF (Low-cost gilt fund)  
+    - **INXG**: iShares UK Index-Linked Gilts UCITS ETF (Inflation-protected bonds)
+    - **GLTY**: SSGA SPDR Bloomberg UK Gilt ETF (Additional gilt exposure)
+    """)
+    
+    # ETF selector
+    available_etfs = ['IGLT', 'VGOV', 'INXG', 'GLTY']
+    selected_etfs = st.multiselect(
+        "Select ETFs to analyze:",
+        options=available_etfs,
+        default=available_etfs,
+        help="Choose which UK gilt ETFs to include in the analysis"
+    )
+    
+    if not selected_etfs:
+        st.warning("Please select at least one ETF to analyze.")
+        return
+    
+    # Load ETF data
+    with st.spinner("Loading ETF data..."):
+        # Get date range from session state
+        start_date, end_date = None, None
+        if hasattr(st.session_state, 'date_range'):
+            start_date, end_date = st.session_state.date_range
+        
+        # Load data
+        latest_data = load_etf_latest_data(selected_etfs)
+        nav_history = load_etf_nav_history(selected_etfs, start_date, end_date)
+        price_history = load_etf_price_history(selected_etfs, start_date, end_date)
+        combined_data = load_etf_combined_data(selected_etfs, start_date, end_date)  # NAV + market prices for premium/discount
+        arbitrage_opportunities = load_etf_arbitrage_opportunities()
+        
+        # Filter arbitrage opportunities to selected ETFs
+        if not arbitrage_opportunities.empty:
+            arbitrage_opportunities = arbitrage_opportunities[
+                arbitrage_opportunities['etf_ticker'].isin(selected_etfs)
+            ]
+    
+    # Check if we have data
+    if latest_data.empty and nav_history.empty and combined_data.empty:
+        st.warning("No ETF data available. Please check the data collection pipeline.")
+        st.info("💡 ETF data is collected daily via the Airflow pipeline from iShares, Vanguard, and other providers.")
+        return
+    
+    # Summary Metrics
+    st.subheader("📊 ETF Market Overview")
+    
+    if not latest_data.empty:
+        metrics = create_etf_summary_metrics(latest_data)
+        
+        col1, col2, col3, col4 = st.columns(4)
+        
+        with col1:
+            st.metric(
+                "🎯 Buy Opportunities", 
+                metrics.get('buy_opportunities', 0),
+                help="ETFs trading at >0.5% discount to NAV"
+            )
+        
+        with col2:
+            st.metric(
+                "⚠️ Sell Opportunities", 
+                metrics.get('sell_opportunities', 0),
+                help="ETFs trading at >0.5% premium to NAV"
+            )
+        
+        with col3:
+            st.metric(
+                "✅ Fair Value ETFs", 
+                metrics.get('fair_value_etfs', 0),
+                help="ETFs trading within ±0.5% of NAV"
+            )
+        
+        with col4:
+            avg_premium = metrics.get('avg_premium_discount', 0)
+            st.metric(
+                "📈 Avg Premium/Discount", 
+                f"{avg_premium:.2f}%",
+                help="Average premium/discount across selected ETFs"
+            )
+    
+    # Premium/Discount Analysis - Main Chart
+    st.subheader("🎯 Premium/Discount Analysis")
+    st.write("**ETF arbitrage opportunities based on your Guide thresholds:**")
+    st.write("- 🟢 **BUY**: ETF discount >0.5% - potential buying opportunity")
+    st.write("- 🔴 **SELL**: ETF premium >0.3% - potential selling opportunity")
+    
+    if not combined_data.empty:
+        fig_premium_discount = create_etf_premium_discount_chart(combined_data)
+        if fig_premium_discount:
+            st.plotly_chart(fig_premium_discount, use_container_width=True, key="etf_premium_discount")
+    else:
+        st.info("Premium/discount analysis requires both ETF NAV and market price data from the same dates")
+    
+    # Trading Signals
+    st.subheader("⚡ Current Trading Signals")
+    
+    if not arbitrage_opportunities.empty:
+        # Trading signals chart
+        fig_signals = create_etf_trading_signals_chart(arbitrage_opportunities)
+        if fig_signals:
+            st.plotly_chart(fig_signals, use_container_width=True, key="etf_trading_signals")
+        
+        # Opportunities table
+        st.subheader("📋 Arbitrage Opportunities Table")
+        opportunities_table = create_etf_arbitrage_opportunities_table(arbitrage_opportunities)
+        if opportunities_table is not None:
+            st.dataframe(
+                opportunities_table,
+                use_container_width=True,
+                key="etf_opportunities_table"
+            )
+        
+        # Strategy implementation guide
+        with st.expander("💡 How to Implement These Strategies"):
+            st.markdown("""
+            **Based on your Gilt Market Analysis Guide:**
+            
+            ### Premium/Discount Trading
+            1. **ETF Premium >0.5%**: 
+               - Consider selling the ETF
+               - Buy underlying gilts directly (if accessible)
+               - Wait for convergence to NAV
+            
+            2. **ETF Discount >0.5%**:
+               - Consider buying the ETF
+               - Sell underlying gilts (if held)
+               - Profit from convergence to NAV
+            
+            ### Cross-ETF Analysis
+            - **IGLT vs VGOV**: Compare broad gilt exposure options
+            - **IGLT vs INXG**: Nominal vs inflation-linked arbitrage
+            - **Volume Analysis**: Monitor creation/redemption flows
+            
+            ### Risk Management
+            - Monitor bid-ask spreads for liquidity
+            - Consider transaction costs
+            - Track institutional flow activity
+            - Use stop-losses at 2x historical spread volatility
+            """)
+    
+    else:
+        st.info("No current arbitrage opportunities detected based on your thresholds")
+    
+    # Performance Comparison
+    st.subheader("📈 ETF Performance & Risk Analysis")
+    
+    if not nav_history.empty:
+        fig_performance = create_etf_performance_comparison_chart(nav_history, price_history)
+        if fig_performance:
+            st.plotly_chart(fig_performance, use_container_width=True, key="etf_performance")
+    else:
+        st.info("Performance analysis requires historical ETF data")
+    
+    # Cross-ETF Analysis (Guide Strategy)
+    st.subheader("🔄 Cross-ETF Analysis: Nominal vs Index-Linked")
+    st.write("**Breakeven inflation strategy implementation from your Guide**")
+    
+    if not nav_history.empty:
+        fig_cross_etf = create_cross_etf_analysis_chart(nav_history)
+        if fig_cross_etf:
+            st.plotly_chart(fig_cross_etf, use_container_width=True, key="cross_etf_analysis")
+        
+        # Strategy explanation
+        with st.expander("🎯 Cross-ETF Strategy Implementation"):
+            st.markdown("""
+            **From your Gilt Market Analysis Guide:**
+            
+            ### Breakeven Inflation Trades
+            - **IGLT (nominal) vs INXG (index-linked)**: Market-implied inflation expectations
+            - **Monitor the spread**: IGLT NAV growth - INXG NAV growth = implied inflation
+            
+            ### Trading Signals
+            1. **Breakevens Too High (>3.5%)**:
+               - Market overestimating inflation
+               - **Trade**: Buy IGLT (nominal), sell INXG (index-linked)
+               
+            2. **Breakevens Too Low (<2.0%)**:
+               - Market underestimating inflation  
+               - **Trade**: Buy INXG (index-linked), sell IGLT (nominal)
+            
+            ### Sector Rotation Signals
+            - **Persistent premiums/discounts**: Indicate investor sentiment shifts
+            - **Volume spikes**: Signal institutional rebalancing
+            - **Creation/redemption activity**: Shows supply/demand imbalances
+            """)
+    
+    else:
+        st.info("Cross-ETF analysis requires historical data for both nominal and index-linked ETFs")
+    
+    # Data Status
+    st.subheader("📊 Data Status")
+    
+    data_status = []
+    for etf in selected_etfs:
+        etf_nav = nav_history[nav_history['etf_ticker'] == etf] if not nav_history.empty else pd.DataFrame()
+        etf_price = price_history[price_history['etf_ticker'] == etf] if not price_history.empty else pd.DataFrame()
+        etf_combined = combined_data[combined_data['etf_ticker'] == etf] if not combined_data.empty else pd.DataFrame()
+        etf_latest = latest_data[latest_data['etf_ticker'] == etf] if not latest_data.empty else pd.DataFrame()
+        
+        nav_status = "✅ Available" if not etf_nav.empty else "❌ No Data"
+        price_status = "✅ Available" if not etf_price.empty else "❌ No Data"
+        combined_status = "✅ Available" if not etf_combined.empty else "❌ No Data"
+        
+        nav_latest = etf_nav['date'].max().strftime('%Y-%m-%d') if not etf_nav.empty else "N/A"
+        price_latest = etf_price['date'].max().strftime('%Y-%m-%d') if not etf_price.empty else "N/A"
+        
+        premium_discount = "N/A"
+        if not etf_latest.empty and 'premium_discount_pct' in etf_latest.columns:
+            pd_val = etf_latest['premium_discount_pct'].iloc[0]
+            premium_discount = f"{pd_val:.2f}%" if pd.notna(pd_val) else "N/A"
+        
+        data_status.append({
+            'ETF': etf,
+            'NAV Data (Provider)': nav_status,
+            'Market Price Data (Investing.com)': price_status,
+            'Combined Data (For Analysis)': combined_status,
+            'Latest NAV': nav_latest,
+            'Latest Price': price_latest,
+            'Current Premium/Discount': premium_discount
+        })
+    
+    status_df = pd.DataFrame(data_status)
+    st.dataframe(status_df, use_container_width=True, key="etf_data_status")
+
+def show_cross_market_analysis():
+    """Display cross-market bond yield analysis and arbitrage opportunities."""
+    st.header("🌍 Cross-Market Bond Analysis")
+    
+    st.markdown("""
+    **Analyze yield differentials and arbitrage opportunities across US, UK, and German government bond markets.**
+    
+    This analysis supports the strategies outlined in the Gilt Market Analysis Guide:
+    - **Cross-Market Spreads**: Track yield differentials for arbitrage opportunities
+    - **Yield Curve Shapes**: Compare curve structures across markets  
+    - **Policy Divergence**: Monitor central bank policy rate differences
+    - **Arbitrage Signals**: Identify extreme spreads requiring attention
+    """)
+    
+    # Load data for all three markets with intelligent database-level aggregation
+    try:
+        # Calculate time span for aggregation if date range is set
+        if hasattr(st.session_state, 'date_range'):
+            start_date, end_date = st.session_state.date_range
+            time_span_days = (end_date - start_date).days
+        else:
+            # Default to 1 year
+            time_span_days = 365
+            end_date = datetime.now()
+            start_date = end_date - timedelta(days=time_span_days)
+        
+        # US Treasury yields - uses intelligent aggregation
+        if hasattr(st.session_state, 'date_range'):
+            us_yields = load_treasury_yields(start_date, end_date)
+        else:
+            us_yields = load_treasury_yields()
+        
+        # UK BoE yields - use aggregated function for proper downsampling
+        uk_yields = load_boe_yield_curves_aggregated_selective(
+            time_span_days, 
+            yield_types=['nominal'], 
+            key_maturities_only=True
+        )
+        
+        # German Bund yields - use aggregated function for proper downsampling
+        german_yields = load_german_bund_yields_aggregated(
+            time_span_days, 
+            key_maturities_only=True
+        )
+        
+        # Policy rates for divergence analysis - use daily data with intelligent aggregation
+        if hasattr(st.session_state, 'date_range'):
+            # Use aggregated Fed funds data for policy rate analysis
+            fed_funds = load_fed_funds_daily_aggregated((end_date - start_date).days)
+            fed_funds = filter_data_by_date_range(fed_funds, start_date, end_date)
+            # Use aggregated UK daily bank rate data
+            uk_bank_rate = load_uk_daily_bank_rate_aggregated((end_date - start_date).days)
+            uk_bank_rate = filter_data_by_date_range(uk_bank_rate, start_date, end_date)
+        else:
+            # Default to daily data for policy rate analysis with 1 year span
+            fed_funds = load_fed_funds_daily_aggregated(365)
+            uk_bank_rate = load_uk_daily_bank_rate_aggregated(365)
+        
+    except Exception as e:
+        st.error(f"Error loading cross-market data: {str(e)}")
+        return
+    
+    # Check if we have data
+    data_available = not (us_yields.empty and uk_yields.empty and german_yields.empty)
+    
+    if not data_available:
+        st.warning("⚠️ No cross-market yield data available. Please ensure the data collection pipelines are running.")
+        return
+    
+    # Maturity selector
+    selected_maturity = st.selectbox(
+        "Select maturity for comparison:",
+        [2.0, 5.0, 10.0, 30.0],
+        index=2,  # Default to 10Y
+        format_func=lambda x: f"{int(x)}-Year"
+    )
+    
+    # Create tabs for different analyses
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "📊 Yield Comparison", 
+        "📈 Cross-Market Spreads", 
+        "🔄 Curve Shapes", 
+        "⚡ Arbitrage Opportunities"
+    ])
+    
+    with tab1:
+        st.subheader(f"{int(selected_maturity)}-Year Government Bond Yields")
+        
+        try:
+            fig_comparison = create_cross_market_yield_comparison(
+                us_yields, uk_yields, german_yields, selected_maturity
+            )
+            if fig_comparison:
+                st.plotly_chart(fig_comparison, use_container_width=True)
+            else:
+                st.info("Insufficient data for yield comparison chart.")
+        except Exception as e:
+            st.error(f"Error creating yield comparison chart: {str(e)}")
+    
+    with tab2:
+        st.subheader("Cross-Market Yield Spreads")
+        st.markdown("**Basis point spreads between government bond yields. Watch for extreme values indicating arbitrage opportunities.**")
+        
+        try:
+            fig_spreads = create_cross_market_spreads_chart(us_yields, uk_yields, german_yields)
+            if fig_spreads:
+                st.plotly_chart(fig_spreads, use_container_width=True)
+            else:
+                st.info("Insufficient data for spreads analysis.")
+        except Exception as e:
+            st.error(f"Error creating spreads chart: {str(e)}")
+    
+    with tab3:
+        st.subheader("Current Yield Curve Shapes")
+        st.markdown("**Compare yield curve structures across markets for relative value analysis.**")
+        
+        try:
+            fig_curves = create_yield_curve_shapes_comparison(us_yields, uk_yields, german_yields)
+            if fig_curves:
+                st.plotly_chart(fig_curves, use_container_width=True)
+            else:
+                st.info("Insufficient data for curve shape comparison.")
+        except Exception as e:
+            st.error(f"Error creating curve shapes chart: {str(e)}")
+        
+        # Policy rate divergence
+        st.subheader("Central Bank Policy Rate Divergence (Daily)")
+        try:
+            fig_policy = create_policy_rate_divergence_chart(fed_funds, uk_bank_rate)
+            if fig_policy:
+                st.plotly_chart(fig_policy, use_container_width=True)
+            else:
+                st.info("Insufficient policy rate data.")
+        except Exception as e:
+            st.error(f"Error creating policy rate chart: {str(e)}")
+    
+    with tab4:
+        st.subheader("Current Arbitrage Opportunities")
+        st.markdown("**Live arbitrage signals based on current yield spreads and historical norms.**")
+        
+        try:
+            arbitrage_table = create_arbitrage_opportunities_table(us_yields, uk_yields, german_yields)
+            if not arbitrage_table.empty:
+                # Style the table
+                def highlight_signals(row):
+                    if row['Signal'] == '🔴 EXTREME':
+                        return ['background-color: #ffebee'] * len(row)
+                    elif row['Signal'] == '🟡 OPPORTUNITY':
+                        return ['background-color: #fff8e1'] * len(row)
+                    else:
+                        return ['background-color: #e8f5e8'] * len(row)
+                
+                styled_table = arbitrage_table.style.apply(highlight_signals, axis=1).format({'Spread_bp': '{:.0f}'})
+                st.dataframe(styled_table, use_container_width=True)
+                
+                # Legend
+                st.markdown("""
+                **Signal Legend:**
+                - 🟢 **NORMAL**: Spreads within typical ranges
+                - 🟡 **OPPORTUNITY**: Spreads above normal - potential arbitrage  
+                - 🔴 **EXTREME**: Spreads far above normal - high probability arbitrage
+                """)
+            else:
+                st.info("No arbitrage opportunities data available.")
+        except Exception as e:
+            st.error(f"Error creating arbitrage opportunities table: {str(e)}")
+        
+        # Analysis notes
+        st.markdown("""
+        ---
+        **💡 Analysis Notes:**
+        - **Normal ranges** vary by maturity: 2Y (15-25bp), 10Y (25-50bp), 30Y (30-75bp)
+        - **Policy-sensitive maturities** (2Y, 5Y) react quickly to central bank expectations
+        - **Long-term spreads** (30Y) influenced by pension fund flows and fiscal concerns  
+        - **Cross-market arbitrage** requires careful consideration of FX risk and transaction costs
+        """)
 
 if __name__ == "__main__":
     try:
