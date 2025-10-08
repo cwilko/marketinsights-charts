@@ -9,6 +9,7 @@ import pandas as pd
 import numpy as np
 import streamlit as st
 from datetime import datetime, timedelta
+from typing import Optional
 from config import CHART_THEME, PRIMARY_COLOR, SECONDARY_COLOR
 
 def create_cross_market_yield_comparison(us_yields_df: pd.DataFrame, 
@@ -365,7 +366,7 @@ def create_yield_curve_shapes_comparison(us_yields_df: pd.DataFrame,
             
             # Extract maturity from string (e.g., "10Y" -> 10)
             us_target = us_target.copy()
-            us_target['maturity_numeric'] = us_target['maturity'].str.extract('(\d+)').astype(float)
+            us_target['maturity_numeric'] = us_target['maturity'].str.extract('(\\d+)').astype(float)
             us_target = us_target.sort_values('maturity_numeric')
             
             fig.add_trace(go.Scatter(
@@ -750,3 +751,385 @@ def create_policy_rate_divergence_chart(us_fed_funds_df: pd.DataFrame,
     )
     
     return fig
+
+def create_sovereign_risk_analysis_chart(uk_yields: pd.DataFrame, us_yields: pd.DataFrame, 
+                                        german_yields: pd.DataFrame) -> Optional[go.Figure]:
+    """
+    Create comprehensive sovereign risk analysis comparing risk premiums across markets.
+    
+    Analyzes relative sovereign risk through:
+    - Long-term yield differentials vs Germany (risk-free benchmark)
+    - 5Y-30Y curve differentials (term structure of risk)
+    - Volatility-adjusted risk premiums
+    """
+    if uk_yields.empty or us_yields.empty or german_yields.empty:
+        return None
+    
+    # Ensure timezone consistency
+    if not uk_yields.empty and 'date' in uk_yields.columns and uk_yields['date'].dt.tz is not None:
+        uk_yields = uk_yields.copy()
+        uk_yields['date'] = uk_yields['date'].dt.tz_localize(None)
+    
+    if not us_yields.empty and 'date' in us_yields.columns and us_yields['date'].dt.tz is not None:
+        us_yields = us_yields.copy()
+        us_yields['date'] = us_yields['date'].dt.tz_localize(None)
+    
+    if not german_yields.empty and 'date' in german_yields.columns and german_yields['date'].dt.tz is not None:
+        german_yields = german_yields.copy()
+        german_yields['date'] = german_yields['date'].dt.tz_localize(None)
+    
+    fig = make_subplots(
+        rows=2, cols=2,
+        subplot_titles=(
+            '10Y Risk Premium vs Germany',
+            '30Y Long-term Risk Premium', 
+            'Term Structure Risk (5Y-30Y Spreads)',
+            'Risk Premium Summary'
+        ),
+        vertical_spacing=0.12,
+        horizontal_spacing=0.1
+    )
+    
+    # Calculate risk premiums vs Germany (using as risk-free benchmark)
+    german_10y = german_yields[german_yields['maturity_years'] == 10.0].copy()
+    uk_10y = uk_yields[(uk_yields['maturity_years'] == 10.0) & (uk_yields['yield_type'] == 'nominal')].copy()
+    us_10y = us_yields[us_yields['maturity'].str.contains('10Y', na=False)].copy()
+    
+    if not german_10y.empty:
+        german_10y_sorted = german_10y[['date', 'yield_rate']].rename(columns={'yield_rate': 'german_10y'}).sort_values('date')
+        
+        # UK risk premium vs Germany
+        if not uk_10y.empty:
+            uk_10y_sorted = uk_10y[['date', 'yield_rate']].rename(columns={'yield_rate': 'uk_10y'}).sort_values('date')
+            
+            merged_uk = pd.merge_asof(
+                uk_10y_sorted, german_10y_sorted,
+                on='date',
+                tolerance=pd.Timedelta(days=31),
+                direction='nearest'
+            ).dropna()
+            
+            if not merged_uk.empty:
+                # Convert UK yield to percentage, calculate risk premium in bp
+                merged_uk['uk_risk_premium'] = (merged_uk['uk_10y'] * 100 - merged_uk['german_10y']) * 100
+                
+                fig.add_trace(
+                    go.Scatter(
+                        x=merged_uk['date'],
+                        y=merged_uk['uk_risk_premium'],
+                        mode='lines',
+                        name='UK 10Y Premium',
+                        line=dict(color='#ff7f0e', width=2),
+                        hovertemplate='<b>UK Risk Premium</b><br>Date: %{x}<br>Premium: %{y:.1f} bp<extra></extra>'
+                    ),
+                    row=1, col=1
+                )
+        
+        # US risk premium vs Germany
+        if not us_10y.empty:
+            us_10y_sorted = us_10y[['date', 'yield_rate']].rename(columns={'yield_rate': 'us_10y'}).sort_values('date')
+            
+            merged_us = pd.merge_asof(
+                us_10y_sorted, german_10y_sorted,
+                on='date',
+                tolerance=pd.Timedelta(days=31),
+                direction='nearest'
+            ).dropna()
+            
+            if not merged_us.empty:
+                # Both yields in percentage, calculate risk premium in bp
+                merged_us['us_risk_premium'] = (merged_us['us_10y'] - merged_us['german_10y']) * 100
+                
+                fig.add_trace(
+                    go.Scatter(
+                        x=merged_us['date'],
+                        y=merged_us['us_risk_premium'],
+                        mode='lines',
+                        name='US 10Y Premium',
+                        line=dict(color='#1f77b4', width=2),
+                        hovertemplate='<b>US Risk Premium</b><br>Date: %{x}<br>Premium: %{y:.1f} bp<extra></extra>'
+                    ),
+                    row=1, col=1
+                )
+    
+    # Chart 2: 30Y long-term risk premiums
+    german_30y = german_yields[german_yields['maturity_years'] == 30.0].copy()
+    uk_30y = uk_yields[(uk_yields['maturity_years'] == 30.0) & (uk_yields['yield_type'] == 'nominal')].copy()
+    us_30y = us_yields[us_yields['maturity'].str.contains('30Y', na=False)].copy()
+    
+    if not german_30y.empty:
+        german_30y_sorted = german_30y[['date', 'yield_rate']].rename(columns={'yield_rate': 'german_30y'}).sort_values('date')
+        
+        # UK 30Y risk premium
+        if not uk_30y.empty:
+            uk_30y_sorted = uk_30y[['date', 'yield_rate']].rename(columns={'yield_rate': 'uk_30y'}).sort_values('date')
+            
+            merged_uk_30 = pd.merge_asof(
+                uk_30y_sorted, german_30y_sorted,
+                on='date',
+                tolerance=pd.Timedelta(days=31),
+                direction='nearest'
+            ).dropna()
+            
+            if not merged_uk_30.empty:
+                merged_uk_30['uk_30y_risk_premium'] = (merged_uk_30['uk_30y'] * 100 - merged_uk_30['german_30y']) * 100
+                
+                fig.add_trace(
+                    go.Scatter(
+                        x=merged_uk_30['date'],
+                        y=merged_uk_30['uk_30y_risk_premium'],
+                        mode='lines',
+                        name='UK 30Y Premium',
+                        line=dict(color='#ff7f0e', width=2),
+                        showlegend=False
+                    ),
+                    row=1, col=2
+                )
+        
+        # US 30Y risk premium
+        if not us_30y.empty:
+            us_30y_sorted = us_30y[['date', 'yield_rate']].rename(columns={'yield_rate': 'us_30y'}).sort_values('date')
+            
+            merged_us_30 = pd.merge_asof(
+                us_30y_sorted, german_30y_sorted,
+                on='date',
+                tolerance=pd.Timedelta(days=31),
+                direction='nearest'
+            ).dropna()
+            
+            if not merged_us_30.empty:
+                merged_us_30['us_30y_risk_premium'] = (merged_us_30['us_30y'] - merged_us_30['german_30y']) * 100
+                
+                fig.add_trace(
+                    go.Scatter(
+                        x=merged_us_30['date'],
+                        y=merged_us_30['us_30y_risk_premium'],
+                        mode='lines',
+                        name='US 30Y Premium',
+                        line=dict(color='#1f77b4', width=2),
+                        showlegend=False
+                    ),
+                    row=1, col=2
+                )
+    
+    # Chart 3: Term structure of risk (5Y-30Y spreads comparison)
+    for country, data, color in [('UK', uk_yields, '#ff7f0e'), ('US', us_yields, '#1f77b4'), ('Germany', german_yields, '#2ca02c')]:
+        if data.empty:
+            continue
+            
+        if country == 'UK':
+            y5 = data[(data['maturity_years'] == 5.0) & (data['yield_type'] == 'nominal')]
+            y30 = data[(data['maturity_years'] == 30.0) & (data['yield_type'] == 'nominal')]
+        elif country == 'US':
+            y5 = data[data['maturity'].str.contains('5Y', na=False)]
+            y30 = data[data['maturity'].str.contains('30Y', na=False)]
+        else:  # Germany
+            y5 = data[data['maturity_years'] == 5.0]
+            y30 = data[data['maturity_years'] == 30.0]
+        
+        if not y5.empty and not y30.empty:
+            y5_sorted = y5[['date', 'yield_rate']].rename(columns={'yield_rate': f'{country.lower()}_5y'}).sort_values('date')
+            y30_sorted = y30[['date', 'yield_rate']].rename(columns={'yield_rate': f'{country.lower()}_30y'}).sort_values('date')
+            
+            merged_term = pd.merge_asof(
+                y5_sorted, y30_sorted,
+                on='date',
+                tolerance=pd.Timedelta(days=31),
+                direction='nearest'
+            ).dropna()
+            
+            if not merged_term.empty:
+                if country == 'UK':
+                    # Convert UK yields to percentage
+                    merged_term['term_spread'] = (merged_term[f'{country.lower()}_30y'] - merged_term[f'{country.lower()}_5y']) * 100 * 100
+                else:
+                    merged_term['term_spread'] = (merged_term[f'{country.lower()}_30y'] - merged_term[f'{country.lower()}_5y']) * 100
+                
+                fig.add_trace(
+                    go.Scatter(
+                        x=merged_term['date'],
+                        y=merged_term['term_spread'],
+                        mode='lines',
+                        name=f'{country} 5Y-30Y',
+                        line=dict(color=color, width=2),
+                        showlegend=False
+                    ),
+                    row=2, col=1
+                )
+    
+    # Add zero reference lines
+    for row in range(1, 3):
+        for col in range(1, 3):
+            fig.add_hline(y=0, line_color="gray", line_width=1, opacity=0.5, row=row, col=col)
+    
+    fig.update_layout(
+        title='Sovereign Risk Analysis - Cross-Market Risk Premiums vs Germany',
+        template=CHART_THEME,
+        height=700,
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="right",
+            x=1
+        )
+    )
+    
+    # Update y-axis labels
+    fig.update_yaxes(title_text="Risk Premium (bp)", row=1, col=1)
+    fig.update_yaxes(title_text="Long-term Premium (bp)", row=1, col=2)
+    fig.update_yaxes(title_text="Term Spread (bp)", row=2, col=1)
+    fig.update_yaxes(title_text="Summary", row=2, col=2)
+    
+    return fig
+
+def create_sovereign_risk_summary_table(uk_yields: pd.DataFrame, us_yields: pd.DataFrame, 
+                                       german_yields: pd.DataFrame) -> Optional[pd.DataFrame]:
+    """Create summary table of current sovereign risk metrics."""
+    if uk_yields.empty or us_yields.empty or german_yields.empty:
+        return None
+    
+    # Ensure timezone consistency first
+    if not uk_yields.empty and 'date' in uk_yields.columns and uk_yields['date'].dt.tz is not None:
+        uk_yields = uk_yields.copy()
+        uk_yields['date'] = uk_yields['date'].dt.tz_localize(None)
+    
+    if not us_yields.empty and 'date' in us_yields.columns and us_yields['date'].dt.tz is not None:
+        us_yields = us_yields.copy()
+        us_yields['date'] = us_yields['date'].dt.tz_localize(None)
+    
+    if not german_yields.empty and 'date' in german_yields.columns and german_yields['date'].dt.tz is not None:
+        german_yields = german_yields.copy()
+        german_yields['date'] = german_yields['date'].dt.tz_localize(None)
+    
+    # Get latest data for each country
+    latest_date = max([
+        uk_yields['date'].max() if not uk_yields.empty else pd.Timestamp.min,
+        us_yields['date'].max() if not us_yields.empty else pd.Timestamp.min,
+        german_yields['date'].max() if not german_yields.empty else pd.Timestamp.min
+    ])
+    
+    # Ensure latest_date is timezone-naive to match processed dataframes
+    if hasattr(latest_date, 'tz') and latest_date.tz is not None:
+        latest_date = latest_date.tz_localize(None)
+    
+    date_tolerance = pd.Timedelta(days=31)
+    risk_summary = []
+    
+    # Get German benchmarks (10Y and 30Y)
+    german_latest = german_yields[
+        abs(german_yields['date'] - latest_date) <= date_tolerance
+    ].sort_values('date').tail(1)
+    
+    if german_latest.empty:
+        return pd.DataFrame()
+    
+    german_10y = german_latest[german_latest['maturity_years'] == 10.0]['yield_rate']
+    german_30y = german_latest[german_latest['maturity_years'] == 30.0]['yield_rate']
+    
+    german_10y_rate = german_10y.iloc[0] if not german_10y.empty else None
+    german_30y_rate = german_30y.iloc[0] if not german_30y.empty else None
+    
+    # UK risk premiums
+    uk_latest = uk_yields[
+        (abs(uk_yields['date'] - latest_date) <= date_tolerance) &
+        (uk_yields['yield_type'] == 'nominal')
+    ].sort_values('date').tail(10)
+    
+    if not uk_latest.empty:
+        uk_10y = uk_latest[uk_latest['maturity_years'] == 10.0]['yield_rate']
+        uk_30y = uk_latest[uk_latest['maturity_years'] == 30.0]['yield_rate']
+        
+        if not uk_10y.empty and german_10y_rate is not None:
+            uk_10y_premium = (uk_10y.iloc[-1] * 100 - german_10y_rate) * 100  # Convert to bp
+            risk_summary.append({
+                'Country': 'UK',
+                'Maturity': '10Y',
+                'Yield': f"{uk_10y.iloc[-1] * 100:.2f}%",
+                'German_Benchmark': f"{german_10y_rate:.2f}%",
+                'Risk_Premium_bp': round(uk_10y_premium, 1),
+                'Risk_Level': get_sovereign_risk_level(uk_10y_premium, 'UK', '10Y')
+            })
+        
+        if not uk_30y.empty and german_30y_rate is not None:
+            uk_30y_premium = (uk_30y.iloc[-1] * 100 - german_30y_rate) * 100  # Convert to bp
+            risk_summary.append({
+                'Country': 'UK',
+                'Maturity': '30Y',
+                'Yield': f"{uk_30y.iloc[-1] * 100:.2f}%",
+                'German_Benchmark': f"{german_30y_rate:.2f}%",
+                'Risk_Premium_bp': round(uk_30y_premium, 1),
+                'Risk_Level': get_sovereign_risk_level(uk_30y_premium, 'UK', '30Y')
+            })
+    
+    # US risk premiums
+    us_latest = us_yields[
+        abs(us_yields['date'] - latest_date) <= date_tolerance
+    ].sort_values('date').tail(10)
+    
+    if not us_latest.empty:
+        us_10y = us_latest[us_latest['maturity'].str.contains('10Y', na=False)]['yield_rate']
+        us_30y = us_latest[us_latest['maturity'].str.contains('30Y', na=False)]['yield_rate']
+        
+        if not us_10y.empty and german_10y_rate is not None:
+            us_10y_premium = (us_10y.iloc[-1] - german_10y_rate) * 100  # Convert to bp
+            risk_summary.append({
+                'Country': 'US',
+                'Maturity': '10Y',
+                'Yield': f"{us_10y.iloc[-1]:.2f}%",
+                'German_Benchmark': f"{german_10y_rate:.2f}%",
+                'Risk_Premium_bp': round(us_10y_premium, 1),
+                'Risk_Level': get_sovereign_risk_level(us_10y_premium, 'US', '10Y')
+            })
+        
+        if not us_30y.empty and german_30y_rate is not None:
+            us_30y_premium = (us_30y.iloc[-1] - german_30y_rate) * 100  # Convert to bp
+            risk_summary.append({
+                'Country': 'US',
+                'Maturity': '30Y',
+                'Yield': f"{us_30y.iloc[-1]:.2f}%",
+                'German_Benchmark': f"{german_30y_rate:.2f}%",
+                'Risk_Premium_bp': round(us_30y_premium, 1),
+                'Risk_Level': get_sovereign_risk_level(us_30y_premium, 'US', '30Y')
+            })
+    
+    return pd.DataFrame(risk_summary)
+
+def get_sovereign_risk_level(premium_bp: float, country: str, maturity: str) -> str:
+    """Determine sovereign risk level based on premium vs Germany."""
+    abs_premium = abs(premium_bp)
+    
+    # Different thresholds for different countries and maturities
+    if country == 'UK':
+        if maturity == '10Y':
+            if abs_premium > 100:
+                return "🔴 HIGH RISK"
+            elif abs_premium > 50:
+                return "🟡 MODERATE RISK"
+            else:
+                return "🟢 LOW RISK"
+        else:  # 30Y
+            if abs_premium > 150:
+                return "🔴 HIGH RISK"
+            elif abs_premium > 75:
+                return "🟡 MODERATE RISK"
+            else:
+                return "🟢 LOW RISK"
+    
+    elif country == 'US':
+        if maturity == '10Y':
+            if abs_premium > 80:
+                return "🔴 HIGH RISK"
+            elif abs_premium > 40:
+                return "🟡 MODERATE RISK"
+            else:
+                return "🟢 LOW RISK"
+        else:  # 30Y
+            if abs_premium > 120:
+                return "🔴 HIGH RISK"
+            elif abs_premium > 60:
+                return "🟡 MODERATE RISK"
+            else:
+                return "🟢 LOW RISK"
+    
+    return "🟢 LOW RISK"

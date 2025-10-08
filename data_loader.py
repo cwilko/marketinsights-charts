@@ -517,6 +517,97 @@ def load_gdp() -> pd.DataFrame:
         return pd.DataFrame()
 
 @st.cache_data(ttl=CACHE_TTL)
+def load_real_gdp_growth_components(start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> pd.DataFrame:
+    """Load Real GDP growth components data combined with GDPNow forecasts."""
+    base_query = """
+    SELECT 
+        COALESCE(gdp.date, forecast.date) as date,
+        gdp.real_gdp_growth,
+        gdp.consumption_contribution,
+        gdp.investment_contribution,
+        gdp.government_contribution,
+        gdp.net_exports_contribution,
+        forecast.forecast_rate as gdp_now_forecast
+    FROM real_gdp_growth_components gdp
+    FULL OUTER JOIN gdpnow_forecasts forecast ON gdp.date = forecast.date
+    """
+    
+    conditions = []
+    params = []
+    
+    if start_date:
+        conditions.append("COALESCE(gdp.date, forecast.date) >= %s")
+        params.append(start_date)
+    
+    if end_date:
+        conditions.append("COALESCE(gdp.date, forecast.date) <= %s")
+        params.append(end_date)
+    
+    if conditions:
+        query = f"{base_query} WHERE {' AND '.join(conditions)} ORDER BY COALESCE(gdp.date, forecast.date) DESC"
+    else:
+        query = f"{base_query} ORDER BY COALESCE(gdp.date, forecast.date) DESC LIMIT 320"
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn, params=params)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading Real GDP Growth Components data: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_real_gdp_growth_components_aggregated(time_span_days: int) -> pd.DataFrame:
+    """Load Real GDP growth components with intelligent database-level aggregation."""
+    aggregation = calculate_aggregation_level_from_days(time_span_days)
+    
+    if aggregation == 'daily':
+        # For daily aggregation (≤ 2 years), use the regular function
+        end_date = datetime.now()
+        start_date = end_date - timedelta(days=time_span_days)
+        return load_real_gdp_growth_components(start_date, end_date)
+    
+    # For weekly/monthly aggregation, use SQL aggregation
+    date_trunc_expr = 'week' if aggregation == 'weekly' else 'month'
+    
+    query = f"""
+    SELECT 
+        date_trunc('{date_trunc_expr}', COALESCE(gdp.date, forecast.date)) as date,
+        AVG(gdp.real_gdp_growth) as real_gdp_growth,
+        AVG(gdp.consumption_contribution) as consumption_contribution,
+        AVG(gdp.investment_contribution) as investment_contribution,
+        AVG(gdp.government_contribution) as government_contribution,
+        AVG(gdp.net_exports_contribution) as net_exports_contribution,
+        AVG(forecast.forecast_rate) as gdp_now_forecast
+    FROM real_gdp_growth_components gdp
+    FULL OUTER JOIN gdpnow_forecasts forecast ON gdp.date = forecast.date
+    WHERE COALESCE(gdp.date, forecast.date) >= CURRENT_DATE - INTERVAL '{time_span_days} days'
+    GROUP BY date_trunc('{date_trunc_expr}', COALESCE(gdp.date, forecast.date))
+    ORDER BY date DESC
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading aggregated Real GDP Growth Components data: {str(e)}")
+        return pd.DataFrame()
+
+def calculate_aggregation_level_from_days(time_span_days: int) -> str:
+    """Determine aggregation level from time span in days."""
+    if time_span_days <= 730:  # 2 years or less
+        return 'daily'
+    elif time_span_days <= 1825:  # 2-5 years  
+        return 'weekly'
+    else:  # > 5 years
+        return 'monthly'
+
+@st.cache_data(ttl=CACHE_TTL)
 def load_pe_ratios() -> pd.DataFrame:
     """Load P/E ratios data."""
     query = """
@@ -705,21 +796,97 @@ def load_uk_unemployment() -> pd.DataFrame:
         return pd.DataFrame()
 
 @st.cache_data(ttl=CACHE_TTL)
-def load_uk_gdp() -> pd.DataFrame:
-    """Load UK GDP monthly data."""
+def load_uk_gdp(sector_classification: str = "A--T") -> pd.DataFrame:
+    """Load UK GDP monthly data for a specific sector classification.
+    
+    Args:
+        sector_classification: The sector to load data for:
+            - "A--T" (default): A-T : Monthly GDP (overall economy)
+            - "A": A : Agriculture
+            - "B-E": B-E : Production Industries  
+            - "F": F : Construction
+            - "G-T": G-T : Index of Services
+    """
     query = """
-    SELECT date, gdp_index
+    SELECT date, sector_classification, gdp_index
     FROM uk_gross_domestic_product
+    WHERE sector_classification = %s
     ORDER BY date DESC
     """
     try:
         conn = get_database_connection()
-        df = pd.read_sql_query(query, conn)
+        df = pd.read_sql_query(query, conn, params=[sector_classification])
         df['date'] = pd.to_datetime(df['date'])
         conn.close()
         return df
     except Exception as e:
-        logger.error(f"Error loading UK GDP data: {str(e)}")
+        logger.error(f"Error loading UK GDP data for sector {sector_classification}: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_uk_gdp_all_sectors(start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> pd.DataFrame:
+    """Load UK GDP monthly data for all sector classifications with date filtering."""
+    query = """
+    SELECT date, sector_classification, gdp_index
+    FROM uk_gross_domestic_product
+    WHERE date >= %s AND date <= %s
+    ORDER BY date DESC, sector_classification
+    """
+    try:
+        conn = get_database_connection()
+        if start_date is None:
+            start_date = datetime(2020, 1, 1)  # Default start
+        if end_date is None:
+            end_date = datetime.now()
+            
+        df = pd.read_sql_query(query, conn, params=[start_date, end_date])
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading UK GDP data for all sectors: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_uk_gdp_all_sectors_aggregated(time_span_days: int) -> pd.DataFrame:
+    """Load UK GDP data for all sectors with intelligent database-level aggregation.
+    
+    Note: UK GDP data is already monthly, so no further aggregation is needed.
+    This function simply applies time-based filtering.
+    """
+    # UK GDP data is already monthly (1st of each month), so no aggregation needed
+    query = """
+    SELECT date, sector_classification, gdp_index
+    FROM uk_gross_domestic_product
+    WHERE date >= CURRENT_DATE - INTERVAL '%s days'
+    ORDER BY date DESC, sector_classification
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn, params=[time_span_days])
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading aggregated UK GDP data for all sectors: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_uk_gdp_sector_weights() -> pd.DataFrame:
+    """Load UK GDP sector weights data."""
+    query = """
+    SELECT section, description, category, weight, data_source, file_version
+    FROM uk_gdp_sector_weights
+    ORDER BY section
+    """
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading UK GDP sector weights: {str(e)}")
         return pd.DataFrame()
 
 @st.cache_data(ttl=CACHE_TTL)
@@ -1601,3 +1768,668 @@ def load_german_bund_yields_latest() -> pd.DataFrame:
     except Exception as e:
         logger.error(f"Error loading latest German Bund yields: {str(e)}")
         return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_uk_swap_rates(start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> pd.DataFrame:
+    """Load UK GBP Interest Rate Swap data."""
+    base_query = """
+    SELECT date, maturity, maturity_years, close_rate as swap_rate
+    FROM uk_swap_rates
+    """
+    
+    conditions = []
+    params = []
+    
+    if start_date:
+        conditions.append("date >= %s")
+        params.append(start_date)
+    
+    if end_date:
+        conditions.append("date <= %s")
+        params.append(end_date)
+    
+    if conditions:
+        query = base_query + " WHERE " + " AND ".join(conditions)
+    else:
+        query = base_query
+    
+    query += " ORDER BY date DESC, maturity_years"
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn, params=params if params else None)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading UK swap rates: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_uk_swap_rates_aggregated(time_span_days: int, maturities: Optional[list] = None) -> pd.DataFrame:
+    """Load UK swap rates with intelligent aggregation based on time span."""
+    # Build maturity filter
+    maturity_filter = ""
+    params = []
+    
+    if maturities:
+        placeholders = ",".join(["%s"] * len(maturities))
+        maturity_filter = f" AND maturity_years IN ({placeholders})"
+        params.extend(maturities)
+    
+    if time_span_days <= 730:  # 2 years or less - daily data
+        query = f"""
+        SELECT date, maturity, maturity_years, close_rate as swap_rate
+        FROM uk_swap_rates
+        WHERE date >= CURRENT_DATE - INTERVAL '{time_span_days} days'{maturity_filter}
+        ORDER BY date DESC, maturity_years
+        """
+    elif time_span_days <= 1825:  # 2-5 years - weekly aggregation
+        query = f"""
+        SELECT 
+            date_trunc('week', date) as date,
+            maturity,
+            maturity_years,
+            AVG(close_rate) as swap_rate
+        FROM uk_swap_rates
+        WHERE date >= CURRENT_DATE - INTERVAL '{time_span_days} days'{maturity_filter}
+        GROUP BY date_trunc('week', date), maturity, maturity_years
+        ORDER BY date DESC, maturity_years
+        """
+    else:  # > 5 years - monthly aggregation
+        query = f"""
+        SELECT 
+            date_trunc('month', date) as date,
+            maturity,
+            maturity_years,
+            AVG(close_rate) as swap_rate
+        FROM uk_swap_rates
+        WHERE date >= CURRENT_DATE - INTERVAL '{time_span_days} days'{maturity_filter}
+        GROUP BY date_trunc('month', date), maturity, maturity_years
+        ORDER BY date DESC, maturity_years
+        """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn, params=params if params else None)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading aggregated UK swap rates: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_uk_swap_rates_latest() -> pd.DataFrame:
+    """Load latest UK swap rates for current yield curve display."""
+    query = """
+    WITH latest_date AS (
+        SELECT MAX(date) as max_date
+        FROM uk_swap_rates
+    )
+    SELECT s.date, s.maturity, s.maturity_years, s.close_rate as swap_rate
+    FROM uk_swap_rates s
+    INNER JOIN latest_date ld ON s.date = ld.max_date
+    ORDER BY s.maturity_years
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading latest UK swap rates: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_us_tips_yields(start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> pd.DataFrame:
+    """Load US TIPS yields data."""
+    query = """
+    SELECT date, maturity, maturity_years, yield_rate
+    FROM us_tips_yields
+    ORDER BY date DESC, maturity_years
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        
+        if start_date or end_date:
+            df = filter_data_by_date_range(df, start_date, end_date)
+            
+        return df
+    except Exception as e:
+        logger.error(f"Error loading US TIPS yields: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_us_tips_yields_aggregated(time_span_days: int, maturities: Optional[list] = None) -> pd.DataFrame:
+    """Load US TIPS yields with intelligent aggregation based on time span."""
+    aggregation = 'daily' if time_span_days <= 730 else 'weekly' if time_span_days <= 1825 else 'monthly'
+    
+    if aggregation == 'daily':
+        query = """
+        SELECT date, maturity, maturity_years, yield_rate
+        FROM us_tips_yields
+        ORDER BY date DESC, maturity_years
+        """
+    elif aggregation == 'weekly':
+        query = """
+        SELECT 
+            date_trunc('week', date) as date,
+            maturity,
+            maturity_years,
+            AVG(yield_rate) as yield_rate
+        FROM us_tips_yields
+        GROUP BY date_trunc('week', date), maturity, maturity_years
+        ORDER BY date DESC, maturity_years
+        """
+    else:  # monthly
+        query = """
+        SELECT 
+            date_trunc('month', date) as date,
+            maturity,
+            maturity_years,
+            AVG(yield_rate) as yield_rate
+        FROM us_tips_yields
+        GROUP BY date_trunc('month', date), maturity, maturity_years
+        ORDER BY date DESC, maturity_years
+        """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        
+        if maturities:
+            df = df[df['maturity'].isin(maturities)]
+            
+        return df
+    except Exception as e:
+        logger.error(f"Error loading aggregated US TIPS yields: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_us_tips_yields_latest() -> pd.DataFrame:
+    """Load latest US TIPS yields for current real yield curve display."""
+    query = """
+    WITH latest_date AS (
+        SELECT MAX(date) as max_date
+        FROM us_tips_yields
+    )
+    SELECT t.date, t.maturity, t.maturity_years, t.yield_rate
+    FROM us_tips_yields t
+    INNER JOIN latest_date ld ON t.date = ld.max_date
+    ORDER BY t.maturity_years
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading latest US TIPS yields: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_us_forward_inflation_expectations(start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> pd.DataFrame:
+    """Load US forward inflation expectations (T5YIFR, etc.)."""
+    query = """
+    SELECT date, maturity_label, expectation_rate, series_id
+    FROM us_forward_inflation_expectations
+    ORDER BY date DESC, series_id
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        
+        if start_date or end_date:
+            df = filter_data_by_date_range(df, start_date, end_date)
+            
+        return df
+    except Exception as e:
+        logger.error(f"Error loading US forward inflation expectations: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_treasury_yield_spreads(start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> pd.DataFrame:
+    """Load and calculate Treasury yield spreads (10Y-2Y, 10Y-3M)."""
+    query = """
+    WITH yields_pivot AS (
+        SELECT 
+            date,
+            MAX(CASE WHEN series_id = 'DGS3MO' THEN yield_rate END) as yield_3m,
+            MAX(CASE WHEN series_id = 'DGS2' THEN yield_rate END) as yield_2y,
+            MAX(CASE WHEN series_id = 'DGS10' THEN yield_rate END) as yield_10y
+        FROM fred_treasury_yields 
+        WHERE series_id IN ('DGS3MO', 'DGS2', 'DGS10')
+        GROUP BY date
+    )
+    SELECT 
+        date,
+        yield_3m,
+        yield_2y, 
+        yield_10y,
+        (yield_10y - yield_2y) as spread_10y2y,
+        (yield_10y - yield_3m) as spread_10y3m
+    FROM yields_pivot
+    WHERE yield_10y IS NOT NULL 
+    ORDER BY date DESC
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        
+        if start_date or end_date:
+            df = filter_data_by_date_range(df, start_date, end_date)
+            
+        return df
+    except Exception as e:
+        logger.error(f"Error loading Treasury yield spreads: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def calculate_breakeven_inflation(start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> pd.DataFrame:
+    """Calculate breakeven inflation from nominal Treasury yields minus TIPS yields."""
+    query = """
+    WITH nominal_yields AS (
+        SELECT 
+            date,
+            CASE 
+                WHEN series_id = 'DGS5' THEN 5
+                WHEN series_id = 'DGS7' THEN 7
+                WHEN series_id = 'DGS10' THEN 10
+                WHEN series_id = 'DGS20' THEN 20
+                WHEN series_id = 'DGS30' THEN 30
+            END as maturity_years,
+            yield_rate as nominal_yield
+        FROM fred_treasury_yields 
+        WHERE series_id IN ('DGS5', 'DGS7', 'DGS10', 'DGS20', 'DGS30')
+    ),
+    tips_yields AS (
+        SELECT 
+            date,
+            maturity_years,
+            yield_rate as tips_yield
+        FROM us_tips_yields
+    )
+    SELECT 
+        n.date,
+        n.maturity_years,
+        CONCAT(n.maturity_years, 'Y') as maturity,
+        n.nominal_yield,
+        t.tips_yield,
+        (n.nominal_yield - t.tips_yield) as breakeven_inflation
+    FROM nominal_yields n
+    INNER JOIN tips_yields t ON n.date = t.date AND n.maturity_years = t.maturity_years
+    WHERE n.nominal_yield IS NOT NULL AND t.tips_yield IS NOT NULL
+    ORDER BY date DESC, maturity_years
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        
+        if start_date or end_date:
+            df = filter_data_by_date_range(df, start_date, end_date)
+            
+        return df
+    except Exception as e:
+        logger.error(f"Error calculating breakeven inflation: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)  
+def calculate_breakeven_inflation_aggregated(time_span_days: int) -> pd.DataFrame:
+    """Calculate breakeven inflation with intelligent aggregation based on time span."""
+    aggregation = 'daily' if time_span_days <= 730 else 'weekly' if time_span_days <= 1825 else 'monthly'
+    
+    if aggregation == 'daily':
+        # Use existing function for daily data
+        end_date = datetime.now()
+        start_date = end_date - timedelta(days=time_span_days)
+        return calculate_breakeven_inflation(start_date, end_date)
+    
+    # Aggregated query for longer periods
+    date_trunc_expr = 'week' if aggregation == 'weekly' else 'month'
+    
+    query = f"""
+    WITH nominal_yields AS (
+        SELECT 
+            date_trunc('{date_trunc_expr}', date) as date,
+            CASE 
+                WHEN series_id = 'DGS5' THEN 5
+                WHEN series_id = 'DGS7' THEN 7
+                WHEN series_id = 'DGS10' THEN 10
+                WHEN series_id = 'DGS20' THEN 20
+                WHEN series_id = 'DGS30' THEN 30
+            END as maturity_years,
+            AVG(yield_rate) as nominal_yield
+        FROM fred_treasury_yields 
+        WHERE series_id IN ('DGS5', 'DGS7', 'DGS10', 'DGS20', 'DGS30')
+        AND date >= CURRENT_DATE - INTERVAL '{time_span_days} days'
+        GROUP BY date_trunc('{date_trunc_expr}', date), series_id
+    ),
+    tips_yields AS (
+        SELECT 
+            date_trunc('{date_trunc_expr}', date) as date,
+            maturity_years,
+            AVG(yield_rate) as tips_yield
+        FROM us_tips_yields
+        WHERE date >= CURRENT_DATE - INTERVAL '{time_span_days} days'
+        GROUP BY date_trunc('{date_trunc_expr}', date), maturity_years
+    )
+    SELECT 
+        n.date,
+        n.maturity_years,
+        CONCAT(n.maturity_years, 'Y') as maturity,
+        n.nominal_yield,
+        t.tips_yield,
+        (n.nominal_yield - t.tips_yield) as breakeven_inflation
+    FROM nominal_yields n
+    INNER JOIN tips_yields t ON n.date = t.date AND n.maturity_years = t.maturity_years
+    WHERE n.nominal_yield IS NOT NULL AND t.tips_yield IS NOT NULL
+    ORDER BY date DESC, maturity_years
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error calculating aggregated breakeven inflation: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_treasury_yield_spreads_aggregated(time_span_days: int) -> pd.DataFrame:
+    """Load Treasury yield spreads with intelligent aggregation based on time span."""
+    aggregation = 'daily' if time_span_days <= 730 else 'weekly' if time_span_days <= 1825 else 'monthly'
+    
+    if aggregation == 'daily':
+        # Use existing function for daily data
+        end_date = datetime.now()
+        start_date = end_date - timedelta(days=time_span_days)
+        return load_treasury_yield_spreads(start_date, end_date)
+    
+    # Aggregated query for longer periods
+    date_trunc_expr = 'week' if aggregation == 'weekly' else 'month'
+    
+    query = f"""
+    WITH yields_pivot AS (
+        SELECT 
+            date_trunc('{date_trunc_expr}', date) as date,
+            AVG(CASE WHEN series_id = 'DGS3MO' THEN yield_rate END) as yield_3m,
+            AVG(CASE WHEN series_id = 'DGS2' THEN yield_rate END) as yield_2y,
+            AVG(CASE WHEN series_id = 'DGS10' THEN yield_rate END) as yield_10y
+        FROM fred_treasury_yields 
+        WHERE series_id IN ('DGS3MO', 'DGS2', 'DGS10')
+        AND date >= CURRENT_DATE - INTERVAL '{time_span_days} days'
+        GROUP BY date_trunc('{date_trunc_expr}', date)
+    )
+    SELECT 
+        date,
+        yield_3m,
+        yield_2y, 
+        yield_10y,
+        (yield_10y - yield_2y) as spread_10y2y,
+        (yield_10y - yield_3m) as spread_10y3m
+    FROM yields_pivot
+    WHERE yield_10y IS NOT NULL 
+    ORDER BY date DESC
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading aggregated Treasury yield spreads: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_us_forward_inflation_expectations_aggregated(time_span_days: int) -> pd.DataFrame:
+    """Load US forward inflation expectations with intelligent aggregation based on time span."""
+    aggregation = 'daily' if time_span_days <= 730 else 'weekly' if time_span_days <= 1825 else 'monthly'
+    
+    if aggregation == 'daily':
+        # Use existing function for daily data
+        end_date = datetime.now()
+        start_date = end_date - timedelta(days=time_span_days)
+        return load_us_forward_inflation_expectations(start_date, end_date)
+    
+    # Aggregated query for longer periods
+    date_trunc_expr = 'week' if aggregation == 'weekly' else 'month'
+    
+    query = f"""
+    SELECT 
+        date_trunc('{date_trunc_expr}', date) as date,
+        maturity_label,
+        AVG(expectation_rate) as expectation_rate,
+        series_id
+    FROM us_forward_inflation_expectations
+    WHERE date >= CURRENT_DATE - INTERVAL '{time_span_days} days'
+    GROUP BY date_trunc('{date_trunc_expr}', date), maturity_label, series_id
+    ORDER BY date DESC, series_id
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading aggregated US forward inflation expectations: {str(e)}")
+        return pd.DataFrame()
+
+# =============================================================================
+# UK Inflation Data Functions
+# =============================================================================
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_uk_inflation_topline_data(start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> pd.DataFrame:
+    """Load UK topline inflation data (CPI, CPIH, RPI) for All Items (00)."""
+    query = """
+    SELECT 
+        p.date,
+        p.series_type,
+        p.index_value,
+        y.yoy_rate_pct
+    FROM uk_inflation_price_data p
+    LEFT JOIN uk_inflation_yoy_ready y ON (
+        p.date = y.date 
+        AND p.coicop_id = y.coicop_id 
+        AND p.series_type = y.series_type
+    )
+    WHERE p.coicop_id = '00'  -- All Items only
+        AND p.series_type IN ('CPI', 'CPIH', 'RPI')
+        AND p.index_value IS NOT NULL
+    ORDER BY p.date DESC, p.series_type
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        
+        if start_date or end_date:
+            df = filter_data_by_date_range(df, start_date, end_date)
+            
+        return df
+    except Exception as e:
+        logger.error(f"Error loading UK topline inflation data: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_uk_inflation_topline_aggregated(time_span_days: int) -> pd.DataFrame:
+    """Load UK topline inflation data with intelligent aggregation."""
+    aggregation = 'daily' if time_span_days <= 730 else 'weekly' if time_span_days <= 1825 else 'monthly'
+    
+    if aggregation == 'daily':
+        end_date = datetime.now()
+        start_date = end_date - timedelta(days=time_span_days)
+        return load_uk_inflation_topline_data(start_date, end_date)
+    
+    # Monthly aggregation for longer periods (UK inflation is monthly data anyway)
+    query = f"""
+    SELECT 
+        p.date,
+        p.series_type,
+        p.index_value,
+        y.yoy_rate_pct
+    FROM uk_inflation_price_data p
+    LEFT JOIN uk_inflation_yoy_ready y ON (
+        p.date = y.date 
+        AND p.coicop_id = y.coicop_id 
+        AND p.series_type = y.series_type
+    )
+    WHERE p.coicop_id = '00'  -- All Items only
+        AND p.series_type IN ('CPI', 'CPIH', 'RPI')
+        AND p.index_value IS NOT NULL
+        AND p.date >= CURRENT_DATE - INTERVAL '{time_span_days} days'
+    ORDER BY p.date DESC, p.series_type
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading UK topline inflation aggregated data: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_uk_inflation_hierarchy() -> pd.DataFrame:
+    """Load UK inflation COICOP hierarchy for dropdown selections."""
+    query = """
+    SELECT 
+        coicop_id,
+        level,
+        parent_id,
+        description,
+        sort_order
+    FROM uk_inflation_coicop_hierarchy
+    ORDER BY level, sort_order, coicop_id
+    """
+    
+    try:
+        conn = get_database_connection()
+        df = pd.read_sql_query(query, conn)
+        conn.close()
+        return df
+    except Exception as e:
+        logger.error(f"Error loading UK inflation hierarchy: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL)
+def load_uk_inflation_contributions(coicop_id: str, series_type: str = 'CPIH', start_date: Optional[datetime] = None, end_date: Optional[datetime] = None) -> pd.DataFrame:
+    """Load child category contributions for a selected COICOP category."""
+    # First get the level of the selected category
+    hierarchy_query = """
+    SELECT level FROM uk_inflation_coicop_hierarchy WHERE coicop_id = %s
+    """
+    
+    try:
+        conn = get_database_connection()
+        
+        # Get parent level
+        result = pd.read_sql_query(hierarchy_query, conn, params=[coicop_id])
+        if result.empty:
+            conn.close()
+            return pd.DataFrame()
+        
+        parent_level = int(result.iloc[0]['level'])  # Convert numpy.int64 to Python int
+        child_level = parent_level + 1
+        
+        # Get children and their contributions
+        query = """
+        WITH topline_data AS (
+            SELECT 
+                date,
+                weight_value as topline_weight
+            FROM uk_inflation_price_data
+            WHERE coicop_id = '00' AND series_type = %s
+        ),
+        children_data AS (
+            SELECT 
+                p.date,
+                h.coicop_id,
+                h.description,
+                p.weight_value,
+                y.yoy_rate_pct,
+                topline.topline_weight
+            FROM uk_inflation_price_data p
+            JOIN uk_inflation_coicop_hierarchy h ON p.coicop_id = h.coicop_id
+            LEFT JOIN uk_inflation_yoy_ready y ON (
+                p.date = y.date 
+                AND p.coicop_id = y.coicop_id 
+                AND p.series_type = y.series_type
+            )
+            JOIN topline_data topline ON p.date = topline.date
+            WHERE h.parent_id = %s 
+                AND h.level = %s
+                AND p.series_type = %s
+                AND p.index_value IS NOT NULL
+        )
+        SELECT 
+            date,
+            coicop_id,
+            description,
+            weight_value,
+            yoy_rate_pct,
+            CASE 
+                WHEN topline_weight > 0 AND yoy_rate_pct IS NOT NULL
+                THEN ROUND((weight_value / topline_weight) * yoy_rate_pct, 4)
+                ELSE NULL
+            END as contribution_ppt
+        FROM children_data
+        ORDER BY date DESC, weight_value DESC
+        """
+        
+        df = pd.read_sql_query(query, conn, params=[series_type, coicop_id, child_level, series_type])
+        df['date'] = pd.to_datetime(df['date'])
+        conn.close()
+        
+        if start_date or end_date:
+            df = filter_data_by_date_range(df, start_date, end_date)
+            
+        return df
+    except Exception as e:
+        logger.error(f"Error loading UK inflation contributions: {str(e)}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=CACHE_TTL) 
+def load_uk_inflation_contributions_aggregated(coicop_id: str, series_type: str, time_span_days: int) -> pd.DataFrame:
+    """Load UK inflation contributions with intelligent aggregation."""
+    aggregation = 'daily' if time_span_days <= 730 else 'weekly' if time_span_days <= 1825 else 'monthly'
+    
+    if aggregation == 'daily':
+        end_date = datetime.now()
+        start_date = end_date - timedelta(days=time_span_days)
+        return load_uk_inflation_contributions(coicop_id, series_type, start_date, end_date)
+    
+    # For longer periods, use the same monthly data (no need to aggregate monthly inflation data)
+    end_date = datetime.now()
+    start_date = end_date - timedelta(days=time_span_days)
+    return load_uk_inflation_contributions(coicop_id, series_type, start_date, end_date)
